@@ -99,7 +99,7 @@ export SI104_LIBUSB=$R/libusb-1.0.dylib
     "servers": {
       "si104": {
         "command": "<repo>\\mcp-server 目录的绝对路径\\.venv\\Scripts\\python.exe",
-        "args": ["<repo>\\...\\utools-si104-mcp\\server.py"]
+        "args": ["<repo>\\...\\utools-si104-mcp\\mcp_server\\server.py"]
         }
     }
   }
@@ -109,7 +109,7 @@ export SI104_LIBUSB=$R/libusb-1.0.dylib
 ### Claude Code
 
 ```bat
-claude mcp add si104 -- <venv>\Scripts\python.exe <repo>\server.py
+claude mcp add si104 -- <venv>\Scripts\python.exe <repo>\mcp_server\server.py
 ```
 
 ### Codex
@@ -119,19 +119,19 @@ claude mcp add si104 -- <venv>\Scripts\python.exe <repo>\server.py
 ```toml
 [mcp_servers.si104]
 command = "<venv>\\Scripts\\python.exe"
-args = ["<repo>\\server.py"]
+args = ["<repo>\\mcp_server\\server.py"]
 ```
 
 ### DeepSeek
 
-App 的 MCP 设置选自定义（stdio）：命令 = `<venv>\Scripts\python.exe`，参数 = `<repo>\server.py`。网页版够不到本机进程，需本机 App 版。
+App 的 MCP 设置选自定义（stdio）：命令 = `<venv>\Scripts\python.exe`，参数 = `<repo>\mcp_server\server.py`。网页版够不到本机进程，需本机 App 版。
 
 ### 调试（MCP Inspector）
 
 不接客户端也能可视化查看工具、schema 并手动调用：
 
 ```bat
-npx @modelcontextprotocol/inspector .venv\Scripts\python.exe server.py
+npx @modelcontextprotocol/inspector .venv\Scripts\python.exe mcp_server\server.py
 ```
 
 ## 使用方法

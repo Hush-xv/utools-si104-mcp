@@ -20,6 +20,6 @@ jobs:
       - name: Lint
         run: ruff check .
       - name: Unit tests (si104_stub)
-        run: python unit_test.py
+        run: python tests/unit_test.py
       - name: Smoke test (stdio, STUB MODE)
-        run: python smoke_test.py
+        run: python tests/smoke_test.py

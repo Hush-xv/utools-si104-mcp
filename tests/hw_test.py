@@ -13,7 +13,7 @@ from pathlib import Path
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-SERVER = Path(__file__).with_name("server.py")
+SERVER = Path(__file__).resolve().parent.parent / "mcp_server" / "server.py"
 SLAVE_CH = int(os.environ.get("SI104_SLAVE_CH", "2"))  # bench wiring: slave-side channel
 
 

@@ -12,7 +12,10 @@ Run: python unit_test.py   (exit 1 on any failure)
 import json
 import struct
 import sys
+from pathlib import Path
 from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "mcp_server"))
 
 import si104_stub
 
