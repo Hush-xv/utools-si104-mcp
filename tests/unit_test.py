@@ -361,9 +361,21 @@ check("i2c reset clears channel config", st.get("role") == 0
 tool("si104_i2c_slave")(channel=3, action="configure", slave_addr=0x55, slave_mode=0)
 d = tool("si104_i2c_scan")(channel=0, first=0x55, last=0x55)
 check("slave answers while its channel is configured", d.get("found") == ["0x55"], str(d))
-tool("si104_i2c_scan")(channel=3, first=0x55, last=0x55)
+# A master operation on the slave's own channel used to be sent, and the
+# firmware wedged the slave (it stopped ACKing until reset). It is now
+# refused before the bus, for all four master tools, and the slave survives.
+d = tool("si104_i2c_scan")(channel=3, first=0x55, last=0x55)
+check("scan on a slave channel is refused before the bus",
+      d.get("refused_before_bus") is True and "needs it as a master" in d.get("error", "")
+      and "si104_i2c_control(channel=3, action='reset')" in d.get("hint", ""), str(d)[:130])
+d = tool("si104_i2c_transfer")(channel=3, address=0x55, rx_size=1)
+check("transfer on a slave channel is refused", d.get("refused_before_bus") is True, str(d)[:90])
+d = tool("si104_i2c_read_regs")(channel=3, address=0x55, reg=0x00)
+check("register read on a slave channel is refused", d.get("refused_before_bus") is True, str(d)[:90])
+d = tool("si104_i2c_write_regs")(channel=3, address=0x55, reg=0x00, data_hex="AA")
+check("register write on a slave channel is refused", d.get("refused_before_bus") is True, str(d)[:90])
 d = tool("si104_i2c_scan")(channel=0, first=0x55, last=0x55)
-check("master reconfiguration removes same-channel slave ACK", d.get("found") == [], str(d))
+check("the slave still answers after the refusals", d.get("found") == ["0x55"], str(d))
 
 d = tool("si104_read_vcc")(serial="NOPE")
 check("unknown serial -> structured error", "error" in d
