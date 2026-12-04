@@ -374,6 +374,12 @@ d = tool("si104_i2c_read_regs")(channel=3, address=0x55, reg=0x00)
 check("register read on a slave channel is refused", d.get("refused_before_bus") is True, str(d)[:90])
 d = tool("si104_i2c_write_regs")(channel=3, address=0x55, reg=0x00, data_hex="AA")
 check("register write on a slave channel is refused", d.get("refused_before_bus") is True, str(d)[:90])
+# A status reply shorter than the 32-byte contract leaves the channel state
+# unknown: the guard must refuse (fail closed), like the CLI does.
+with patch.object(si104_stub.Device, "status", side_effect=lambda channel: b"\x01"):
+    d = tool("si104_i2c_transfer")(channel=3, address=0x55, rx_size=1)
+check("a short status reply refuses the master configure", d.get("refused_before_bus") is True
+      and "short status reply" in d.get("error", ""), str(d)[:120])
 d = tool("si104_i2c_scan")(channel=0, first=0x55, last=0x55)
 check("the slave still answers after the refusals", d.get("found") == ["0x55"], str(d))
 
