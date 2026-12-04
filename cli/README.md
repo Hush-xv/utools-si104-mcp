@@ -140,7 +140,7 @@ si104 comp bash > si104.bash
 | `spistop` | 取消长发送或进行中的传输 | |
 | `raw` | 厂商请求透传 | `--interface`、`--command`、`--payload` |
 
-所有命令都接受 `--serial` 指定适配器，也读环境变量 `SI104_SERIAL` 和配置文件，都没有时用找到的第一台。优先级：`--serial` > `SI104_SERIAL` > 配置文件。操作日志的三个开关 `--log`、`--log-file <FILE>`、`--no-log` 也是全局的，见「操作日志」。
+所有命令都接受 `--serial` 指定适配器，也读环境变量 `SI104_SERIAL` 和配置文件，都没有时用找到的第一台。优先级：`--serial` > `SI104_SERIAL` > 配置文件。操作日志的三个开关 `--log`、`--log-file <FILE>`、`--no-log` 也是全局的，见「操作日志」；`--json` 同样是全局的，见「JSON 输出」。
 
 - **速率**：`--rate 400k`、`--rate 1M`、`--rate 250k` 直接写速率，100k / 400k / 1M 用固件预设，其它 10 kHz–1 MHz 的整数速率走自定义模式。也可以用 `--mode`（0 = 100k、1 = 400k、2 = 1M、3 = 自定义）加 `--bus-hz`，两者不能和 `--rate` 同时给。都省略时用会话速率和配置文件里的值，命令行下没有配置文件时是 100 kHz。SPI 的 `--hz` 同样接受 `k` / `m` 后缀，例如 `--hz 50k`、`--hz 10M`。
 - **通道**：`--channel` 省略时用会话通道，命令行下来自配置文件，默认 0。
@@ -204,6 +204,25 @@ bus_hz = 250000
 - 打开适配器失败时只输出一句原因和一行 `hint:`，覆盖四种情况：找不到指定的序列号、一台适配器都没有、有多台却没指定 `--serial`、适配器被别的程序占用（Windows 上此时 SDK 报 `code=-8`、`backend_code=-3`）。其它情况保留带错误码的完整报告。
 - 脚本解析用 `data_hex=`、`rx_hex=`、`size=`、`written_bytes=` 这些字段，它们不随显示样式变化。`i2c` 在 `--rx` 大于 0 时输出 `rx_hex=` / `rx_bytes=`；纯写（给了 `--tx`、没给 `--rx`）输出 `written_bytes=N`，不再打空的 rx 行。
 - `spitx` 保留 `words=` 行，并额外显示 `transfer=direct` 或 `transfer=staged`。SDK 对 504 字节以内的数据走普通 SPI 传输，此时 `spist` 可能保持 idle；超过 504 字节才使用分块上传并留下完成记录。
+
+## JSON 输出（`--json`）
+
+全局开关，写在命令前后都可以，也可以在启动 shell 时给出（`si104 --json`）。一条命令在标准输出上只输出一行 JSON，本来用 `hint:`、`note:` 打印的提示和错误不再以文本出现。交互 shell 的专有词（`channel`、`addr` 等）照旧输出文本，所以 `si104 --json` 加管道可以一条命令一个对象地取结果。
+
+```
+{"data_hex":"11223344","exit_code":0,"ok":true,"size":4}
+{"addresses":["0x42","0x45"],"exit_code":0,"found":2,"ok":true}
+{"blocks":{"vcc":{"adc":"3162 mV","output":"yes","threshold":"1000 mV","valid":"yes"}},"exit_code":0,"ok":true,"rx_bytes":2,"rx_hex":"1122"}
+{"backend":"0","code":"-10 (device rejected the request)","completion_unknown":"true","errors":["[register read] device rejected command (status=7)"],"exit_code":1,"firmware_status":"7 (IO_ERROR)","hints":["the target did not ACK or the bus errored - check the address and wiring","completion_unknown=true - the transfer may have hit the bus; verify device state before re-sending"],"ok":false}
+```
+
+- **`ok` 和 `exit_code`**：每条命令都有，和进程退出码一致。
+- **顶层键**：`key=value` 行和状态块的字段，键名是屏幕上的名字，块里的标签转成 snake_case（`Register width` → `register_width`）。只有一组输出时它就在顶层；有多组时 `key=value` 行留在顶层，带标题的块各成一个对象放进 `blocks`，以标题命名，例如 `blocks.i2c_channel_0_status.role`。
+- **值**：命令给出的数量是数字（`size`、`found`、`written_bytes`、`words`），其余是屏幕上的原文（`"3218 mV"`、`"0x42"`）。类型不由文本推断，`data_hex` 的 `11223344` 是字符串。
+- **数组**：`scan` 的 `addresses` 是数组。`list` 另有 `adapters`（每台一个对象：`serial`、`vid`、`pid`、`bus`、`device`），`info` 另有 `model`、`protocol`、`channels`、`vcc`，`info --verbose` 另有 `runtime_counters`，下标就是位置序号。
+- **`results`**：不是 `key=value` 的结果行原样放进数组，例如 `["ch2 reset"]`，以及 `list` 的每一行。
+- **`errors`、`hints`**：命令报告的错误和提示。设备错误的 `code`、`backend`、`firmware_status`、`completion_unknown` 在顶层。
+- **参数错误**（退出码 2）分两种。命令行解析器报的（拼错的选项、缺少必填项）仍是文本，写在标准错误上，标准输出为空，例如 `si104 read --address 0x45 --json`。命令自己检查出来的则有 JSON，例如 `read --reg 0x300`。
 
 ## 约定
 

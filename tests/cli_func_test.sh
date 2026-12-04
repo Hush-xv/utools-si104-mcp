@@ -240,6 +240,28 @@ check "register read"                    0 'data_hex=11223344  size=4'        re
 # The `i2c --help` example: one pointer byte, then a read, like `read` does.
 check "the i2c help example points, then reads" 0 'rx_hex=11223344  rx_bytes=4' i2c --address 0x45 --tx 20 --rx 4
 check "a 4-byte read shows the register offsets" 0 '^  0020  11 22 33 44' read --address 0x45 --reg 0x20 --size 4
+echo "== JSON output (--json)"
+check "--json: a register read" 0 '^\{"data_hex":"11223344","exit_code":0,"ok":true,"size":4\}$' read --address 0x45 --reg 0x20 --size 4 --json
+check "--json: a write" 0 '^\{"exit_code":0,"ok":true,"written_bytes":4\}$' write --address 0x45 --reg 0x20 --data 11223344 --json
+check "--json: a device error keeps its codes" 1 '^\{"backend":"[0-9-]+","code":"-10 \(device rejected the request\)","completion_unknown":"[a-z]+","errors":\["\[register read\] ' read --address 0x71 --reg 0x20 --size 1 --json
+check "--json: scan lists its addresses" 0 '^\{"addresses":\["0x45"\],"exit_code":0,"found":1,"ok":true\}$' scan --json
+check "--json: an empty scan keeps its hints" 0 '^\{"addresses":\[\],"exit_code":0,"found":0,"hints":\["no I2C device answered on channel 0 .*pull-ups","on a loopback fixture.*0x42"\],"ok":true\}$' scan --first 0x20 --last 0x2f --json
+check "--json: vcc is one group at the top level" 0 '^\{"adc":"[0-9]+ mV","exit_code":0,"fail_reason":"[0-9]+","measured":"[0-9]+ mV","ok":true,"op_result":"[0-9]+","output":"yes","persisted":"yes","threshold":"[0-9]+ mV"\}$' vcc --json
+check "--json: list has its adapters as records" 0 '^\{"adapters":\[\{"bus":[0-9]+,"device":[0-9]+,"pid":"E481","serial":"SI104[0-9A-F]+","vid":"34B7"\}\],"exit_code":0,"ok":true,"results":\["SI104[0-9A-F]+ +34B7:E481  bus [0-9]+  device [0-9]+"\]\}$' list --json
+check "--json: a monitored transfer has its block under blocks" 0 '^\{"blocks":\{"vcc":\{"adc":"[0-9]+ mV","output":"yes","threshold":"[0-9]+ mV","valid":"yes"\}},"exit_code":0,"ok":true,"rx_bytes":2,"rx_hex":"[0-9a-f]{4}"\}$' i2c --address 0x45 --tx 20 --rx 2 --vcc-mon --json
+# A shell fed from a pipe prints one object per command; its own words
+# (`addr`, `rate`) stay text, so of these four lines two are JSON.
+jsonl=$({ printf '%s\n' "addr 0x45" "read 0x20 4" "rate 9k" "scan"; echo exit; } | "$X" --json --no-log 2>/dev/null | grep '^{')
+if [ "$(printf '%s\n' "$jsonl" | wc -l | tr -d ' ')" = 2 ] && grep -q '"data_hex":"11223344"' <<<"$jsonl" &&
+   grep -q '"addresses":\["0x45"\]' <<<"$jsonl" &&
+   [ "$("$X" scan --json 2>/dev/null | wc -l | tr -d ' ')" = 1 ]; then
+    echo "ok   a piped shell with --json prints one object per command, and nothing else on stdout"
+    pass=$((pass + 1))
+else
+    echo "FAIL a piped shell with --json prints one object per command, and nothing else"
+    printf '%s\n' "$jsonl" | sed 's/^/     | /'
+    fail=$((fail + 1))
+fi
 check "scan finds the new address"       0 'found=1  addresses=0x45'          scan
 check "16-bit pointers"                  0 'Register width +16 bits'         slave --channel 2 --action configure --addr 0x45 --slave-mode 2 --reg16
 check "register write, 16-bit pointer"   0 'written_bytes=1'                 write --address 0x45 --reg 0x0035 --reg16 --data cc

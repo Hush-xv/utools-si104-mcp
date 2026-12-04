@@ -17,7 +17,7 @@ use rustyline::validate::Validator;
 use rustyline::{CompletionType, Config, Context, Editor, Helper};
 
 use crate::ui;
-use crate::{run, Cli, Commands, Ctx};
+use crate::{Cli, Commands, Ctx};
 use si104::{Device, UsbInfo, ALL_INTERFACES};
 
 type Shell = Editor<ShellCompleter, DefaultHistory>;
@@ -654,7 +654,10 @@ fn highlight(line: &str) -> String {
 }
 
 fn banner(ctx: &Ctx) {
-    println!("{}  {}", "SI104 CLI".bold().cyan(), "USB-to-I2C/SPI Adapter Debug Shell");
+    println!(
+        "{}  USB-to-I2C/SPI Adapter Debug Shell",
+        "SI104 CLI".bold().cyan()
+    );
     println!();
 
     let mut rows = vec![
@@ -834,7 +837,8 @@ fn dispatch(parts: &[&str], ctx: &Ctx) {
                 }
                 // A failed command must not take the shell down.
                 Some(cmd) => {
-                    if let Err(code) = run(cmd, &ctx) {
+                    let code = crate::run_reported(cmd, &ctx, ctx.json || cli.json);
+                    if code != 0 {
                         crate::journal::exit(code);
                     }
                 }
@@ -1745,9 +1749,7 @@ mod tests {
             vec!["slave", "--action", "pop"]
         );
         // Flag-style lines pass through untouched.
-        assert!(
-            slave_args(&["slave", "--action", "configure", "--addr", "0x42"]).is_none()
-        );
+        assert!(slave_args(&["slave", "--action", "configure", "--addr", "0x42"]).is_none());
     }
 
     /// (insertable, shown text) of the hint for `line`.
