@@ -49,9 +49,10 @@ const PROBE_TIMEOUT_MS: u16 = 50;
 
 /// A single write of this many bytes or more took the adapter offline for
 /// minutes on hardware, with an SI104 register-mode slave answering: its
-/// register mirror is 256 bytes. Said at the write, not refused.
+/// register mirror is addressed in 256-byte pages. Said at the write, not
+/// refused.
 const BIG_WRITE: usize = 320;
-const BIG_WRITE_HINT: &str = "a single write of 320 B or more to an SI104 register-mode slave took the adapter offline for minutes on hardware; its register mirror is 256 B";
+const BIG_WRITE_HINT: &str = "a single write of 320 B or more to an SI104 register-mode slave took the adapter offline for minutes on hardware; its register mirror is addressed in 256-byte pages";
 
 /// The only adapter model seen so far; any other prints as a number.
 const SI104_MODEL: u32 = 0x5349_0104;
