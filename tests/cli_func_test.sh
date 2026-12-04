@@ -11,11 +11,12 @@
 # process holding the adapter makes the checks fail with "USB access denied".
 # The path is made absolute: some checks run from another directory (the
 # profile ones), and the runtime DLLs sit next to the executable. Already
-# absolute paths are kept, in either the Unix or the Windows form (the
-# latter is what pasting from Explorer gives).
+# absolute paths are kept: Unix style, Windows drive style, and MSYS-style
+# UNC (`//server/share`); a bare `C:name` is drive-relative and is kept as
+# such, since prefixing a working directory would change its meaning.
 X="${1:?usage: cli_func_test.sh <si104.exe>}"
 case "$X" in
-    /* | [A-Za-z]:[\\/]*) ;;
+    /* | [A-Za-z]:[\\/]* | //*) ;;
     *) X="$PWD/${X#./}" ;;
 esac
 pass=0
