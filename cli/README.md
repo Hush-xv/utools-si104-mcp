@@ -22,6 +22,18 @@ libusb-1.0.dll
 
 厂商只提供动态库，所以 exe 无法做成单文件。目标机器还需要 Microsoft Visual C++ 2015-2022 Redistributable (x64)：`si104_sdk.dll` 依赖 `MSVCP140.dll`、`VCRUNTIME140.dll`、`VCRUNTIME140_1.dll`，这是厂商 DLL 自带的依赖。
 
+### macOS（Apple Silicon）
+
+```bash
+cd cli
+cargo build --release
+cp ../runtime/macos-arm64/libsi104_sdk*.dylib target/release/
+export SI104_LIBUSB="$PWD/../runtime/macos-arm64/libusb-1.0.dylib"
+./target/release/si104
+```
+
+`build.rs` 在 macOS 目标上把 `@executable_path` 写进了 rpath，可执行文件旁边有 `libsi104_sdk.1.dylib` 和 `libsi104_sdk.1.0.5.dylib`（都在仓库的 `runtime/macos-arm64/`）就能加载 SDK，不需要 `DYLD_LIBRARY_PATH`。`SI104_LIBUSB` 目前还得给：SDK 按名字 `libusb-1.0.so.0` 找 libusb，mac 上没有这个名字，要用它指向 `libusb-1.0.dylib`。分发时把 `si104`、两个 SDK 库和 `libusb-1.0.dylib` 放在同一目录，`SI104_LIBUSB` 指向后者。`cargo test --release` 的测试程序也要加载 SDK 库，所以两个 `libsi104_sdk*.dylib` 还要再复制一份到 `target/release/deps/`。
+
 ## 交互 shell
 
 双击 `si104.exe`，或不带参数运行，进入交互 shell：
@@ -71,9 +83,9 @@ ch2 reset
 SI104 iic 2 M @0x45 400 kHz>
 ```
 
-- **启动标识**：交互 shell 启动时显示 ASCII `SI104` 字样和适配器说明；不影响单条命令输出。
+- **启动标识**：交互 shell 启动时显示一行 `SI104 CLI  USB-to-I2C/SPI Adapter Debug Shell`，下面是会话摘要；不影响单条命令输出。
 - **行编辑**：↑ ↓ 翻历史，Ctrl+R 搜索历史，Ctrl+A / E 跳到行首行尾，Ctrl+C 取消当前行。
-- **Tab 补全**：子命令和 `--选项`。带值的选项补成 `--channel=`，再按一次 Tab 列出取值。`--channel`、`--action`、`--slave-mode`、`--mode`，以及 `spitx` 的 `--bits`，这类固定取值可以补全（`spi` 的 `--bits` 允许 1..32，不列取值）。补全内容直接读自命令定义，和 `--help` 不会不一致；`profile ` 之后列出配置文件里的 profile 名；`addr ` 和 `--address=` 之后列出最近一次 `scan` 扫到的地址。
+- **Tab 补全**：子命令和 `--选项`。带值的选项补成 `--channel=`，再按一次 Tab 列出取值。`--channel`、`--action`、`--slave-mode`、`--mode`，以及 `spitx` 的 `--bits`，这类固定取值可以补全（`spi` 的 `--bits` 允许 1..32，不列取值）。补全内容直接读自命令定义，和 `--help` 不会不一致；`profile ` 之后列出配置文件里的 profile 名；`addr ` 和 `--address=` 之后列出最近一次 `scan` 扫到的地址；`sleep ` 和 `watch --interval` 之后列出几种时长写法，`watch ` 之后列出它能重复的命令。
 - **灰字提示**：输入命令的前几个字母时，后面灰字显示唯一匹配的剩余部分，按 End 或 → 补全。命令名后打一个空格，灰字显示这条命令的作用和必填选项，例如 `slave ` 后面是它的作用和 `required: --action`。
 - **语法高亮**：完整的命令名加粗绿色，存在的选项青色，拼错的命令或选项红色。还在输入中的前缀不染色。
 - **提示符**：`SI104 iic <通道>` 开头。后面依次是：主从标志 `M` / `S`（进入 shell，以及切换适配器或通道、执行 `slave` / `recover` 命令后查询角色；查不到就不显示）；会话适配器序列号末四位 `(21F0)`（来自 `--serial`、`SI104_SERIAL` 或配置文件）；目标地址 `@0x45`；速率不是 100 kHz 时显示当前速率。
@@ -93,7 +105,7 @@ SI104 iic 2 M @0x45 400 kHz>
   - `help`：按用途分组显示命令；`help quickstart` 查看常用操作示例；`help scan` 查看该命令的完整参数帮助。
   - `exit`（或 `quit`、`q`）：退出。
 
-命令出错时 shell 打印 `(exit code N)` 并继续运行，无论是设备出错、参数写错、命令拼错，还是 `read` 没设 `addr` 这类被拒绝的行。输入历史保存在 `%LOCALAPPDATA%\utools\si104\data\history`，下次打开 shell 时 ↑ 键能翻到之前敲过的命令；多个 shell 会话会追加各自的新命令，保存失败时会提示。敲过的每条命令和它的结果还会写进操作日志，见「操作日志」。两者都可以用 `si104 --no-log` 关掉。用管道把命令喂给 shell（脚本用法）时不保存输入历史，操作日志写进当天的文件，见「操作日志」。
+命令出错时 shell 继续运行，无论是设备出错、参数写错、命令拼错，还是 `read` 没设 `addr` 这类被拒绝的行。输入来自管道（脚本用法）时，每条出错的命令后面在标准错误上打一行 `(exit code N)`，给脚本读；在终端里交互使用时没有这一行，错误信息本身已经说明了问题。输入历史保存在 `%LOCALAPPDATA%\utools\si104\data\history`，下次打开 shell 时 ↑ 键能翻到之前敲过的命令；多个 shell 会话会追加各自的新命令，保存失败时会提示。敲过的每条命令和它的结果还会写进操作日志，见「操作日志」。两者都可以用 `si104 --no-log` 关掉。用管道把命令喂给 shell（脚本用法）时不保存输入历史，操作日志写进当天的文件，见「操作日志」。
 
 `--profile` 在启动 shell 时生效；在 shell 里写到命令后面（如 `scan --profile lab`）会提示改用 `profile NAME` 切换当前会话。只输入 `--serial X` 而不带命令时不会改变会话，只提示给出一条命令。`comp` 是给外部终端用的，在 shell 里输入它只提示到外部运行，不会把脚本刷进会话。
 
@@ -323,7 +335,7 @@ cargo test --release
 bash tests\cli_func_test.sh cli\target\release\si104.exe
 ```
 
-它逐项断言退出码和输出内容，覆盖三种从机模式的收发、寄存器读写（含 16-bit 指针的区分性检查）、`--rate` 的几种写法、profile（单发前后、= 形式、未知名、文件默认值）、主机命令拦截、SPI 回环、长发送、shell 的 `channel` / `rate` / `addr` / `read` / `write`、操作日志、VCC 断电时的报错等 125 项。过程中会把共享 VCC 断开再恢复（以 `--persist` 方式打开），用通道 0 和通道 2 做回环，结束时复位通道 2。
+它逐项断言退出码和输出内容，覆盖三种从机模式的收发、寄存器读写（含 16-bit 指针的区分性检查）、`--rate` 的几种写法、profile（单发前后、= 形式、未知名、文件默认值）、主机命令拦截、SPI 回环、长发送、shell 的 `channel` / `rate` / `addr` / `read` / `write`、操作日志、`--json`、脚本（`--script`、`source`、`sleep`）、`watch`、VCC 断电时的报错等 164 项。过程中会把共享 VCC 断开再恢复（以 `--persist` 方式打开），用通道 0 和通道 2 做回环，结束时复位通道 2。Ctrl+C 的两项靠发送 SIGINT，只在 POSIX 上跑，Windows 上标 `skip`。
 
 ## 验证状态（2026-12-03）
 
@@ -371,6 +383,8 @@ shell 的 `profile` 命令是用管道把命令喂给 shell 实测的：`profile
 
 `--profile` 全局化与测试框架修复（2026-12-04 17:45）：`--profile` 改成全局选项，`si104 scan --profile lab`（写在命令后）和 `--profile=NAME` 形式都生效，真机确认解析出的通道/速率与写在前面完全一致，未知名字两个位置报同样的错；shell 里仍被拒绝并提示 `profile <敲的名字>`，拒绝后的 `config` 证明会话未被改动。参数提示里为旧行为准备的两条 `--profile` 分支删除。功能测试加了 `== profiles` 一节共 7 项；过程中抓到并修掉测试框架自身的两个缺陷：exe 相对路径在换目录的检查下失效（开头统一转绝对路径），以及 `(cd … && check …)` 在子 shell 里计数、失败不计入 `fail`（新增 `check_in` 只在执行命令时换目录）；用不存在的 exe 注入验证失败会被计数（`passed 2, failed 122`）。单元测试 55 项（新增 profile 解析位置测试），clippy、fmt 零警告，功能测试 125 项全过。
 
+四个新功能（2026-12-05，macOS Apple Silicon，回环台架 IIC0 接 IIC2、SPI D0 接 D1）：`scan` 列出 8-bit 读写形式、`--json`、脚本（`--script`、`source`、`sleep`、Ctrl+C）和 `watch`，各一个提交。功能测试 164 项全过，单元测试 78 项，clippy 和 fmt 零警告。`--json` 逐条命令核对了 17 种形态，标准输出都恰好是一个对象，并用 Python 解析过。单元测试抓到一处设计错误并已改正：原先“纯数字的值输出成数字”会把 `data_hex` 的 `11223344` 当成数字，现在只有命令明确给出的数量才是数字。`watch` 的原地刷新在伪终端里看过转义序列，“ADC 抖动不算变化”有真机检查。Ctrl+C 在伪终端里按了三处：`sleep` 执行中（0.6 秒打断 3 秒的等待，shell 继续）、提示符处（取消当前输入）、`watch` 执行中（输出汇总后回到提示符）。功能测试脚本补了两处：通道 2 在做成从机前先复位（固件跨会话保持通道模式，之前这几项的结果取决于跑测试之前适配器留下的状态），Ctrl+C 的两项只在 POSIX 上跑。
+
 未验证：
 
 - **一台适配器都没插、以及多台适配器没指定 `--serial` 时的提示**：只有单元测试覆盖映射，没有插拔验证；实测过的只有“被占用”这一条路径。
@@ -379,5 +393,7 @@ shell 的 `profile` 命令是用管道把命令喂给 shell 实测的：`profile
 - **`--data16` 和 `--big-endian` 的内部数据解释**：四组配置都能完成寄存器回环，线上回读字节相同；手册仅定义配置位，尚无能区分内部字节序的观测量。
 - **长发送的线上数据**：512 字节分块上传的固件完成记录已确认；该接口只发送不回读，仍需外部 SPI 采集确认线上数据与 CS 时序。
 - **VCC 回读与请求不一致的错误路径**：正常硬件操作未触发此故障。
-- **macOS / Linux 构建**：`build.rs` 已配置 Windows x64、Linux x64 和 Apple Silicon macOS 的仓库内动态库搜索路径；后两种平台尚未实际构建验证。
+- **Linux 构建**：`build.rs` 已配置 Linux x64 的仓库内动态库搜索路径，尚未实际构建验证。macOS（Apple Silicon）已构建并在真机上跑通，见「macOS」。
+- **Windows 控制台下的 Ctrl+C**：`sleep`、`watch` 和脚本靠 `ctrlc` 接收控制台事件、在两次采样之间生效，这条路径只在 mac 上用 SIGINT 和伪终端验证过。Windows 终端里 `watch` 原地刷新那一行的显示（依赖 VT 转义序列）也没看过。
+- **`watch --json` 和脚本在 Windows 批处理里的用法**：只在 POSIX shell 下验证过。
 - **干净机器上的运行**：需要 VC++ Redistributable，未实测。

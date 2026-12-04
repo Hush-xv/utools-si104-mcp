@@ -155,7 +155,7 @@ npx @modelcontextprotocol/inspector .venv\Scripts\python.exe mcp_server\server.p
 
 ## 命令行工具（Rust CLI）
 
-仓库还带一个不经 AI 的命令行工具，行为与这里的 14 个工具一致：16 个子命令，外加一个带补全和灰字提示的交互 shell。构建方法和用法见 [`cli/README.md`](cli/README.md)。
+仓库还带一个不经 AI 的命令行工具，行为与这里的 14 个工具一致：17 个子命令，外加一个带补全和灰字提示的交互 shell。同一条命令既能一行行敲，也能写进脚本文件跑（`--script`）；要给脚本读结果时加 `--json`，每条命令输出一个 JSON 对象；要盯一个寄存器时用 `watch`，有变化才打印。构建方法和用法见 [`cli/README.md`](cli/README.md)。
 
 ```bat
 cd cli
@@ -163,6 +163,8 @@ cargo build --release
 copy ..\sdk\runtime\windows-x64\bin\*.dll target\release\
 target\release\si104.exe scan
 ```
+
+macOS（Apple Silicon）的构建和运行方法见 [`cli/README.md`](cli/README.md) 的「macOS」一节。
 
 接好台架回环（IIC0↔IIC2、SPI D0↔D1）后可以跑 CLI 的功能测试：`bash tests/cli_func_test.sh cli/target/release/si104.exe`。
 
