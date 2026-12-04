@@ -19,7 +19,9 @@
 //! Exit codes: 0 ok, 1 device error, 2 argument or configuration error.
 
 mod config;
+mod interrupt;
 mod journal;
+mod script;
 mod shell;
 mod ui;
 mod util;
@@ -35,6 +37,11 @@ use std::path::Path;
 use std::process::exit;
 use std::sync::Mutex;
 use std::time::Duration;
+
+/// The journal is one for the process: tests that write a log line take
+/// turns, so that one test's line is not another's.
+#[cfg(test)]
+pub(crate) static JOURNAL_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 /// Per-address probe timeout for `scan` (ms).
 const PROBE_TIMEOUT_MS: u16 = 50;
@@ -93,6 +100,7 @@ const ROOT_EXAMPLES: &str = concat!(
     // 2000 would be two bytes and write 0x00 into register 0x20.
     "  si104 i2c --address 0x45 --tx 20 --rx 2      Point at register 0x20, then read 2 bytes\n",
     "  si104 spi --tx a55a --rx 2                   Check a D0-to-D1 loopback connection\n",
+    "  si104 --script init.si104                    Run the shell lines of a file; stop at the first that fails\n",
 );
 const I2C_EXAMPLES: &str = concat!(
     "Examples:\n",
@@ -217,6 +225,11 @@ pub struct Cli {
     /// "errors". The commands only; the shell's own words stay text
     #[arg(long, global = true)]
     pub json: bool,
+
+    /// Run the shell lines of this file in a fresh session, then exit. The
+    /// first line that fails ends the run with its exit code
+    #[arg(long, value_name = "FILE")]
+    pub script: Option<std::path::PathBuf>,
 
     /// Omit to enter the interactive shell
     #[command(subcommand)]
@@ -1781,7 +1794,8 @@ fn start_journal(cli: &Cli, ctx: &Ctx, typed: bool) {
     let path = match &cli.log_file {
         Some(file) => Some(file.clone()),
         None if cli.log || (cli.command.is_none() && !cli.no_log) => {
-            let scope = log_scope(cli.command.is_some(), typed);
+            // A script is automation, like a shell fed from a pipe.
+            let scope = log_scope(cli.command.is_some() || cli.script.is_some(), typed);
             match journal::default_path(scope) {
                 Ok(path) => Some(path),
                 Err(message) => {
@@ -1877,6 +1891,17 @@ fn main() {
         generate_completions(*shell);
         return;
     }
+    // clap takes both; which one was meant is not for it to say.
+    if cli.script.is_some() && cli.command.is_some() {
+        ui::error(
+            "`--script FILE` runs a file of shell lines and takes no command; put the command in the file",
+        );
+        exit(2);
+    }
+    // Ctrl+C is a flag where a line can run long: the shell and a script.
+    if cli.command.is_none() {
+        interrupt::install();
+    }
     // A shell that reads its lines from a pipe is a script's: it keeps no
     // input history and logs into the day's file.
     let typed = std::io::stdin().is_terminal();
@@ -1897,7 +1922,7 @@ fn main() {
             exit(2);
         }
     };
-    let ctx = Ctx {
+    let mut ctx = Ctx {
         serial: cli.serial.clone().or(settings.serial),
         serial_override: cli.serial.clone().map(Some),
         profile: profile_name,
@@ -1919,7 +1944,11 @@ fn main() {
             journal::finish();
             code
         }
-        None => shell::repl(ctx, config, !cli.no_log && typed),
+        None => match cli.script {
+            // No line editor: nothing is typed at a script.
+            Some(path) => script::run(&path.display().to_string(), &mut ctx, &config),
+            None => shell::repl(ctx, config, !cli.no_log && typed),
+        },
     };
     exit(code);
 }

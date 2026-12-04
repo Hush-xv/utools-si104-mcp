@@ -12,6 +12,8 @@ clap = { version = "4", features = ["derive", "env"] }
 clap_complete = "4"
 rustyline = "19"
 colored = "3"
+# Ctrl+C as a flag, where a line can run long (the shell, `watch`).
+ctrlc = "3"
 # Configuration file: the same three crates espflash uses for its TOML config.
 serde = { version = "1.0", features = ["derive"] }
 # The document `--json` prints.

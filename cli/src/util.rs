@@ -7,6 +7,7 @@
 
 use crate::ui;
 use si104::Error;
+use std::time::Duration;
 
 /// SDK Guide section 8 error table (official meanings of the unified codes).
 fn code_meaning(code: i32) -> &'static str {
@@ -127,6 +128,38 @@ pub fn parse_rate(value: &str) -> Result<(u8, u32), String> {
         _ => 3,
     };
     Ok((mode, hz))
+}
+
+const DURATION_HELP: &str = "a duration needs a unit: `200ms`, `1s` or `1.5s`";
+
+// shortcut: a day at most; raise it if a script ever waits longer.
+const MAX_DURATION_MS: u64 = 86_400_000;
+
+/// A wait as people write it: `200ms`, `1s`, `1.5s`. A bare number is
+/// ambiguous (ms? s?), so it needs the unit.
+pub fn parse_duration(value: &str) -> Result<Duration, String> {
+    let value = value.trim();
+    let (number, unit_ms) = match (value.strip_suffix("ms"), value.strip_suffix('s')) {
+        (Some(number), _) => (number, 1),
+        (None, Some(number)) => (number, 1000),
+        _ => return Err(DURATION_HELP.to_string()),
+    };
+    let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    if !digits(whole) || (number.contains('.') && !digits(fraction)) {
+        return Err(DURATION_HELP.to_string());
+    }
+    // Milliseconds at most: a fourth digit of the fraction is cut off.
+    let fraction = format!("{fraction:0<3}");
+    let fraction_ms = fraction[..3].parse::<u64>().expect("digits") * unit_ms / 1000;
+    whole
+        .parse::<u64>()
+        .ok()
+        .and_then(|whole| whole.checked_mul(unit_ms))
+        .and_then(|whole| whole.checked_add(fraction_ms))
+        .filter(|ms| *ms <= MAX_DURATION_MS)
+        .map(Duration::from_millis)
+        .ok_or_else(|| format!("a duration is at most {MAX_DURATION_MS}ms (a day)"))
 }
 
 /// Print a device error with the verified semantics from the MCP server:
@@ -636,6 +669,31 @@ mod tests {
         // No known next step: the caller keeps the full report.
         assert!(text(-4, 0).is_none());
         assert!(text(-8, 7).is_none());
+    }
+
+    #[test]
+    fn durations_need_a_unit_and_take_a_fraction() {
+        assert_eq!(parse_duration("200ms").unwrap(), Duration::from_millis(200));
+        assert_eq!(parse_duration("1s").unwrap(), Duration::from_secs(1));
+        assert_eq!(parse_duration("1.5s").unwrap(), Duration::from_millis(1500));
+        assert_eq!(
+            parse_duration(" 0.25s ").unwrap(),
+            Duration::from_millis(250)
+        );
+        // A fraction of a millisecond is cut off, not rounded up.
+        assert_eq!(parse_duration("1.5ms").unwrap(), Duration::from_millis(1));
+        assert_eq!(
+            parse_duration("86400000ms").unwrap(),
+            Duration::from_secs(86_400)
+        );
+        for bad in [
+            "", "5", "1x", "-1s", "s", "1.5", ".5s", "1.s", "ms", "1.5.5s",
+        ] {
+            assert_eq!(parse_duration(bad).unwrap_err(), DURATION_HELP, "{bad:?}");
+        }
+        let day = "a duration is at most 86400000ms (a day)";
+        assert_eq!(parse_duration("86400001ms").unwrap_err(), day);
+        assert_eq!(parse_duration("99999999999999999999s").unwrap_err(), day);
     }
 
     #[test]
