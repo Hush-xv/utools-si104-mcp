@@ -235,6 +235,7 @@ fn value_candidates(command: Option<&str>, option: &str, addresses: &[String]) -
         (_, "interface") => ["0", "1", "2", "3", "4", "5"].map(str::to_string).to_vec(),
         (_, "mode") => ["0", "1", "2", "3"].map(str::to_string).to_vec(),
         (Some("spitx"), "bits") => ["8", "16", "32"].map(str::to_string).to_vec(),
+        (Some("watch"), "interval") => ["200ms", "500ms", "1s"].map(str::to_string).to_vec(),
         (Some("scan"), "first") => ["0x08"].map(str::to_string).to_vec(),
         (Some("scan"), "last") => ["0x77"].map(str::to_string).to_vec(),
         _ => Vec::new(),
@@ -293,6 +294,7 @@ fn print_command_help() {
                 command("write"),
                 command("slave"),
                 command("recover"),
+                command("watch"),
             ],
         ),
         (
@@ -359,6 +361,10 @@ fn print_quickstart() {
         (
             "spi --tx a55a --rx 2",
             "Check a D0-to-D1 loopback connection",
+        ),
+        (
+            "watch read 0x20 4",
+            "Repeat the read; show each change, Ctrl+C stops it",
         ),
         ("help <command>", "Show every option for one command"),
     ];
@@ -495,6 +501,12 @@ fn complete(
             }
             None if name == "sleep" && before.len() == 1 => {
                 for value in ["1s", "200ms"] {
+                    texts.push((value.into(), value.into(), value.into()));
+                }
+            }
+            // `watch `: the commands it may repeat.
+            None if name == "watch" && before.len() == 1 => {
+                for value in ["i2c", "read", "scan", "slave", "spi", "spist", "vcc"] {
                     texts.push((value.into(), value.into(), value.into()));
                 }
             }
@@ -823,16 +835,7 @@ fn dispatch(parts: &[&str], ctx: &Ctx) {
     let args = std::iter::once("si104").chain(parts.iter().copied());
     match Cli::try_parse_from(args) {
         Ok(cli) => {
-            if let Some(profile) = cli.profile.as_deref() {
-                ui::error("--profile is only read when starting the shell");
-                ui::hint(&format!("switch this session with `profile {profile}`"));
-                return;
-            }
-            if cli.log || cli.no_log || cli.log_file.is_some() {
-                // Refused, so that the log does not record it as done.
-                ui::error(
-                    "logging is chosen when the shell starts: `si104 --no-log`, or `si104 --log-file FILE`",
-                );
+            if crate::session_only(&cli).is_some() {
                 return;
             }
             // A `--serial` on the command line wins over the shell's.
@@ -863,24 +866,7 @@ fn dispatch(parts: &[&str], ctx: &Ctx) {
             }
         }
         Err(e) => {
-            // Asking for the help or the version is not a mistake, whatever
-            // clap's exit path; anything else is.
-            use clap::error::ErrorKind;
-            if !matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) {
-                // clap's first line already says "error: ", which the log adds.
-                let first = e.to_string();
-                crate::journal::error(
-                    first
-                        .lines()
-                        .next()
-                        .unwrap_or_default()
-                        .trim_start_matches("error: "),
-                );
-            }
-            let _ = e.print();
-            if let Some(hint) = crate::argument_hint(parts.first().copied(), &e, true) {
-                ui::hint(&hint);
-            }
+            crate::clap_failure(e, parts.first().copied(), true);
         }
     }
 }
@@ -1055,6 +1041,17 @@ fn has_addr(ctx: &Ctx, form: &str) -> bool {
 /// so `slave configure 0x42`, `slave write cafebabe`, `slave read 4`,
 /// `slave push cafe` and `slave pop 4` read like the other short forms.
 /// Lines that start with a flag pass through untouched for clap to parse.
+/// The short forms of the shell as the options they stand for: `read 0x20
+/// 4` is `read --reg 0x20 --size 4`, `slave read 4` is `slave --action
+/// read --size 4`. Anything else is given back as it is.
+pub fn short_form<'a>(parts: &'a [&'a str]) -> Vec<&'a str> {
+    match parts.first() {
+        Some(&"read") => register_args(parts, "--size").unwrap_or_else(|| parts.to_vec()),
+        Some(&"slave") => slave_args(parts).unwrap_or_else(|| parts.to_vec()),
+        _ => parts.to_vec(),
+    }
+}
+
 fn slave_args<'a>(parts: &'a [&'a str]) -> Option<Vec<&'a str>> {
     let [command, action, tail @ ..] = parts else {
         return None;

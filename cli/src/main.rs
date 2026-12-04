@@ -25,6 +25,7 @@ mod script;
 mod shell;
 mod ui;
 mod util;
+mod watch;
 
 use clap::builder::TypedValueParser;
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
@@ -185,6 +186,13 @@ const SPISTOP_EXAMPLES: &str = concat!(
     "Examples:\n",
     "  si104 spistop                          Cancel a long send or a transfer that does not finish\n",
 );
+const WATCH_EXAMPLES: &str = concat!(
+    "Examples:\n",
+    "  si104 watch read --reg 0x20 --size 4         Channel 0, every 500 ms, until Ctrl+C\n",
+    "  si104 watch read --reg 0x20 --size 4 --interval 200ms\n",
+    "  si104 watch vcc --count 10                   The pull-up supply, ten samples\n",
+    "  si104 watch --interval 1s scan               The options go before the command as well\n",
+);
 
 #[derive(Parser)]
 #[command(
@@ -270,7 +278,7 @@ fn slave_mode_parser() -> impl clap::builder::TypedValueParser<Value = u8> + 'st
     clap::builder::EnumValueParser::<SlaveMode>::new().map(|mode| mode as u8)
 }
 
-#[derive(Subcommand)]
+#[derive(Clone, Subcommand)]
 pub enum Commands {
     /// Generate shell completion scripts
     #[command(name = "comp", after_help = COMP_EXAMPLES)]
@@ -583,9 +591,23 @@ pub enum Commands {
         #[arg(long)]
         payload: Option<String>,
     },
+
+    /// Repeat a read-only command and show each change in what it returns; Ctrl+C stops it
+    #[command(name = "watch", after_help = WATCH_EXAMPLES)]
+    Watch {
+        /// Time between two samples; typed after the command, it is read there as well
+        #[arg(long, value_parser = util::parse_duration, value_name = "DURATION")]
+        interval: Option<Duration>,
+        /// Stop after this many samples; typed after the command, it is read there as well
+        #[arg(long, value_name = "N")]
+        count: Option<u64>,
+        /// The command to repeat with its own options, then `--interval DURATION` and `--count N` where they are usually typed
+        #[arg(trailing_var_arg = true, required = true, value_name = "COMMAND")]
+        rest: Vec<String>,
+    },
 }
 
-#[derive(Subcommand)]
+#[derive(Clone, Subcommand)]
 pub enum ConfigCommands {
     /// Show the active configuration and resolved defaults
     #[command(name = "show")]
@@ -600,7 +622,7 @@ fn dev<T>(r: Result<T, Error>, context: &str) -> CmdResult<T> {
     })
 }
 
-fn bad_arg(msg: String) -> i32 {
+pub(crate) fn bad_arg(msg: String) -> i32 {
     ui::error(&format!("invalid argument: {msg}"));
     2
 }
@@ -1744,14 +1766,20 @@ pub fn run(cmd: Commands, ctx: &Ctx) -> CmdResult<()> {
             let reply = dev(d.request(interface, cmd as u8, &payload), "raw request")?;
             print_data("reply_hex", "reply_bytes", &reply, 0);
         }
+        Commands::Watch {
+            interval,
+            count,
+            rest,
+        } => return watch::run(interval, count, &rest, ctx),
     }
     Ok(())
 }
 
 /// Run a command with its output as asked for: text, or with `--json` one
 /// document built from what it showed. The exit code is the command's.
+/// `watch` prints a document per change itself.
 pub fn run_reported(cmd: Commands, ctx: &Ctx, json: bool) -> i32 {
-    if !json {
+    if !json || matches!(cmd, Commands::Watch { .. }) {
         return run(cmd, ctx).err().unwrap_or(0);
     }
     let (result, captured) = ui::capture(|| run(cmd, ctx));
@@ -1878,6 +1906,51 @@ fn argument_hint(command: Option<&str>, error: &clap::Error, shell: bool) -> Opt
     }
 }
 
+/// Options that are read when the shell starts, refused inside a line of
+/// it and inside a `watch` line: the exit code once they are reported.
+fn session_only(cli: &Cli) -> Option<i32> {
+    if let Some(profile) = cli.profile.as_deref() {
+        ui::error("--profile is only read when starting the shell");
+        ui::hint(&format!("switch this session with `profile {profile}`"));
+        return Some(2);
+    }
+    if cli.log || cli.no_log || cli.log_file.is_some() {
+        // Refused, so that the log does not record it as done.
+        ui::error(
+            "logging is chosen when the shell starts: `si104 --no-log`, or `si104 --log-file FILE`",
+        );
+        return Some(2);
+    }
+    None
+}
+
+/// clap's own report of a line that does not parse, with one more line
+/// where its tip misleads. The exit code clap gives, 0 for help.
+fn clap_failure(error: clap::Error, command: Option<&str>, shell: bool) -> i32 {
+    use clap::error::ErrorKind;
+    // Asking for the help or the version is not a mistake, whatever clap's
+    // exit path; anything else is.
+    if !matches!(
+        error.kind(),
+        ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+    ) {
+        // clap's first line already says "error: ", which the log adds.
+        let first = error.to_string();
+        journal::error(
+            first
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .trim_start_matches("error: "),
+        );
+    }
+    let _ = error.print();
+    if let Some(hint) = argument_hint(command, &error, shell) {
+        ui::hint(&hint);
+    }
+    error.exit_code()
+}
+
 fn main() {
     let cli = Cli::try_parse().unwrap_or_else(|e| {
         // clap's own exit path, with one more line where its tip misleads.
@@ -1898,8 +1971,9 @@ fn main() {
         );
         exit(2);
     }
-    // Ctrl+C is a flag where a line can run long: the shell and a script.
-    if cli.command.is_none() {
+    // Ctrl+C is a flag where a line can run long: the shell, a script and
+    // `watch`.
+    if cli.command.is_none() || matches!(cli.command, Some(Commands::Watch { .. })) {
         interrupt::install();
     }
     // A shell that reads its lines from a pipe is a script's: it keeps no
@@ -1942,6 +2016,7 @@ fn main() {
                 journal::exit(code);
             }
             journal::finish();
+            interrupt::acknowledge();
             code
         }
         None => match cli.script {
@@ -2181,7 +2256,7 @@ mod cli_tests {
             names,
             [
                 "comp", "config", "list", "info", "vcc", "i2c", "scan", "read", "write", "slave",
-                "recover", "spi", "spitx", "spist", "spistop", "raw",
+                "recover", "spi", "spitx", "spist", "spistop", "raw", "watch",
             ]
             .map(String::from)
         );

@@ -148,7 +148,7 @@ check "spist names what it shows"        0 'Long send;;State +[a-z_]+ *$;;Sessio
 check "raw VCC query"                    0 'reply_bytes=10'                 raw --interface 0 --command 0x1F
 # Every subcommand's help ends in copyable examples (the README says so).
 missing=""
-for c in comp config list info vcc i2c scan read write slave recover spi spitx spist spistop raw; do
+for c in comp config list info vcc i2c scan read write slave recover spi spitx spist spistop raw watch; do
     "$X" "$c" --help 2>&1 | grep -q '^Examples:' || missing="$missing $c"
 done
 if [ -z "$missing" ]; then
@@ -201,6 +201,10 @@ check "spi read over the cap"            2 'rx must be 0..512'                sp
 
 echo "== I2C raw slave on ch2, master on ch0"
 ch2_dirty=1
+# The firmware keeps a channel's configuration across sessions: whatever the
+# adapter was left as (a register-mode slave makes `configure --addr 0x42`
+# keep that mode) must not color what follows.
+check "ch2 starts as a master"          0 'ch2 reset'                       recover --channel 2 --action reset
 check "configure raw slave 0x42"         0 'Role +slave;;Initialized +yes;;Address +0x42' slave --channel 2 --action configure --addr 0x42
 check "scan finds it"                    0 'found=1  addresses=0x42'          scan
 check "scan names the 8-bit read and write forms" 0 '^0x42 \(0x84 W\) \(0x85 R\)$' scan
@@ -440,6 +444,93 @@ esac
 rm -rf "$scd"
 # What follows needs the register slave the earlier sections used.
 check "script: the register slave again for what follows" 0 'Logic mode +register' slave --channel 2 --action configure --addr 0x45 --slave-mode 2
+
+echo "== watch"
+"$X" write --address 0x45 --reg 0x20 --data 11223344 >/dev/null 2>&1
+wd=$(mktemp -d)
+check "watch: a register that does not change" 0 'every 20ms;;^[0-9:.]+  data_hex=11223344  size=4$;;^samples=5  changes=0  errors=0  duration=[0-9.]+s$' \
+    watch read --address 0x45 --reg 0x20 --size 4 --count 5 --interval 20ms
+check "watch: the ADC reading that jitters is no change" 0 'every 40ms;;^samples=4  changes=0  errors=0' \
+    watch --interval 40ms --count 4 vcc
+check "watch --json: one object per change, then a summary" 0 \
+    '^\{"data_hex":"11223344","exit_code":0,"ok":true,"size":4,"time":"[0-9:.]+"\}$;;^\{"changes":0,"duration_s":[0-9.]+,"errors":0,"exit_code":0,"ok":true,"samples":2\}$' \
+    watch read --address 0x45 --reg 0x20 --size 4 --count 2 --interval 20ms --json
+check "watch: a write is refused" 2 'read-only commands only.*not that command' \
+    watch write --address 0x45 --reg 0x20 --data aa --count 1
+check "watch: vcc --on is refused" 2 'not vcc with --on or --off' watch vcc --on --count 1
+check "watch: a transfer that only writes is refused" 2 'not i2c without --rx' watch i2c --address 0x45 --tx aa --count 1
+check_not "watch: a usage error is not retried" 2 'size must be 1..512, got 0' 'every .*Ctrl+C' \
+    watch read --address 0x45 --reg 0x20 --size 0 --count 3
+check "watch: the interval needs a unit" 2 'invalid argument: --interval 5: a duration needs a unit' \
+    watch read --address 0x45 --reg 0x20 --size 4 --interval 5
+check "watch: --count counts samples, from 1" 2 'invalid argument: --count needs a number of samples of at least 1, got 0' \
+    watch read --address 0x45 --reg 0x20 --size 4 --count 0
+check "watch: the logging options go before it" 2 'type them before .watch.' \
+    watch read --address 0x45 --reg 0x20 --size 4 --count 1 --log-file "$wd/none.log"
+"$X" --no-log watch read --address 0x71 --reg 0x20 --size 1 --count 3 --interval 20ms > "$wd/err.out" 2>&1
+rc=$?
+if [ "$rc" = 1 ] && [ "$(grep -c 'error: \[register read\]' "$wd/err.out")" = 1 ] &&
+   grep -q -E '^samples=3  changes=0  errors=3  duration=' "$wd/err.out"; then
+    echo "ok   watch: an error is said once, counted in each sample, and fails the run"
+    pass=$((pass + 1))
+else
+    echo "FAIL watch: an error is said once, counted in each sample, and fails the run: rc=$rc, want 1"
+    sed 's/^/     | /' "$wd/err.out"
+    fail=$((fail + 1))
+fi
+# A change made from outside while the register is watched. The adapter is
+# one process's at a time, so the write is tried until it lands between two
+# samples; bounded, so a watch that never lets go cannot hang the test.
+"$X" --no-log watch read --address 0x45 --reg 0x20 --size 4 --count 25 --interval 100ms > "$wd/change.out" 2>&1 &
+watcher=$!
+sleep 0.8
+tries=0
+until "$X" write --address 0x45 --reg 0x20 --data 1122aa44 >/dev/null 2>&1; do
+    tries=$((tries + 1))
+    [ "$tries" -ge 50 ] && break
+    sleep 0.03
+done
+wait "$watcher"
+rc=$?
+if [ "$tries" -lt 50 ] && [ "$rc" = 0 ] &&
+   grep -q -E '^[0-9:.]+  data_hex=11223344  size=4$' "$wd/change.out" &&
+   grep -q -E '^[0-9:.]+  data_hex=1122aa44  size=4$' "$wd/change.out" &&
+   grep -q -E '^samples=25  changes=1  errors=0  duration=' "$wd/change.out" &&
+   [ "$(grep -c 'data_hex=' "$wd/change.out")" = 2 ]; then
+    echo "ok   watch: a change gets a line of its own, with its time"
+    pass=$((pass + 1))
+else
+    echo "FAIL watch: a change gets a line of its own, with its time: rc=$rc, tries=$tries"
+    sed 's/^/     | /' "$wd/change.out"
+    fail=$((fail + 1))
+fi
+# Ctrl+C stops a watch between two samples. A Windows console gets Ctrl+C
+# as an event a script cannot send, so only POSIX is checked.
+case "$(uname -s)" in
+    Linux* | Darwin*)
+        "$X" --no-log watch vcc --interval 200ms > "$wd/int.out" 2>&1 &
+        watcher=$!
+        sleep 0.7
+        kill -INT "$watcher" 2>/dev/null
+        wait "$watcher"
+        rc=$?
+        if [ "$rc" = 130 ] && grep -q -E '^samples=[0-9]+  changes=0  errors=0  duration=' "$wd/int.out"; then
+            echo "ok   Ctrl+C stops a watch with its summary (exit code 130)"
+            pass=$((pass + 1))
+        else
+            echo "FAIL Ctrl+C stops a watch with its summary: rc=$rc, want 130"
+            sed 's/^/     | /' "$wd/int.out"
+            fail=$((fail + 1))
+        fi
+        ;;
+    *) echo "skip Ctrl+C stops a watch: this platform cannot send SIGINT to the executable" ;;
+esac
+rm -rf "$wd"
+shell_check "watch in the shell takes the session address" 'every 30ms.*data_hex=1122  size=2.*samples=2  changes=0' \
+    "addr 0x45" "watch read 0x20 2 --count 2 --interval 30ms"
+shell_check "watch in the shell refuses a write" "read-only commands only.*\(exit code 2\)" "watch slave write aa"
+# Leave the register as the earlier sections had it.
+"$X" write --address 0x45 --reg 0x20 --data 11223344 >/dev/null 2>&1
 
 echo "== SPI loopback (D0 <-> D1)"
 check "8-bit words"                      0 'rx_hex=a55ac35c  rx_bytes=4'     spi --tx a55ac35c --rx 4

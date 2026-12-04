@@ -131,6 +131,30 @@ init.si104:7: stopped at `read 0x20 4` (exit code 2)
 - **操作日志**：文件里的每一行各记一条，`source` 自己那一行记在它们后面，耗时是整个文件的总和。`si104 --script` 按自动化对待：日志写进当天的文件（`si104-20261204.log`），不保存输入历史，`--no-log` 可以关掉。
 - **现成的脚本素材**：输入历史文件逐行保存了敲过的每条命令，复制一份、删掉不要的行就是一个脚本。
 
+## `watch`：盯着一个值
+
+重复一条只读命令，有变化才打印一行，变化的字节加粗黄色：
+
+```
+SI104 iic 0 M @0x45> watch read 0x20 4 --interval 200ms
+every 200ms; Ctrl+C stops
+00:38:11.590  data_hex=11223344  size=4
+00:38:12.330  data_hex=1122aa44  size=4
+00:38:12.851  data_hex=1122aabb  size=4
+samples=30  changes=2  errors=0  duration=3.1s
+```
+
+在终端里，最新的一次采样另占一行原地刷新，后面带 `samples=`、`changes=`、`errors=` 计数，寄存器不变时也看得出它在跑。这一行最长 79 列，放不下时用 `...` 截断，完整数据在上面的变化记录里。输出重定向或设置了 `NO_COLOR` 时没有这一行。
+
+- **能盯的命令**：`read`、`scan`、`vcc`（只读）、`spist`、带 `--rx` 的 `i2c` 和 `spi`、`slave` 的 `read` 和 `pop`。写类的（`write`、`raw`、`vcc --on`、`slave write`）会被拒绝，重复写会反复冲击器件。
+- **`--interval DURATION`** 是两次采样之间的间隔，默认 500ms；**`--count N`** 是采样 N 次后退出。两个写在命令前后都可以，`watch --interval 1s scan` 和 `watch scan --interval 1s` 等价。
+- **什么算变化**：和上一次采样逐字段比较，`*_hex` 字段按字节标出来。`measured` 和 `adc`（电压的 ADC 读数会抖）、`transactions` 和 `events`（每次传输都在涨的计数）不算，所以 `watch vcc` 只在 Output、Persisted 这类状态变了时才打印。
+- **出错不中止**：采样出错时打印一次（红色）并继续，连续相同的错误不重复打印，只在原地刷新的那行里累加 `errors=`。有过出错的 `watch` 退出码是 1。参数错误（退出码 2）重试也不会变，所以立即退出。
+- **Ctrl+C** 在两次采样之间生效，`watch` 打印汇总后以 130 退出。
+- **`--json`**：每次变化输出一个对象（多一个 `time` 字段），结束时输出一个汇总对象，没有原地刷新的那行。
+- **每次采样都是一条完整的命令**：打开适配器、检查通道角色、配置、传输、关闭，和单发命令一样，所以「主机命令不碰从机通道」这些保护同样生效。采样率上限大约每秒 20 到 30 次。`watch scan` 每次都扫整个范围，适配器里「无人应答」的错误计数会随之增长。
+- **日志和 profile 的选项写在 `watch` 前面**：`watch` 后面的内容都属于被重复的那条命令，所以是 `si104 --log-file run.log watch read ...`。操作日志里 `watch` 这一行记下每次变化的结果和最后的汇总，不记每一次采样。
+
 ## 单发命令
 
 ```bat
@@ -175,6 +199,7 @@ si104 comp bash > si104.bash
 | `spist` | 长发送状态 | |
 | `spistop` | 取消长发送或进行中的传输 | |
 | `raw` | 厂商请求透传 | `--interface`、`--command`、`--payload` |
+| `watch` | 重复一条只读命令，有变化才打印一行 | `--interval`、`--count`，后面跟被重复的命令 |
 
 所有命令都接受 `--serial` 指定适配器，也读环境变量 `SI104_SERIAL` 和配置文件，都没有时用找到的第一台。优先级：`--serial` > `SI104_SERIAL` > 配置文件。操作日志的三个开关 `--log`、`--log-file <FILE>`、`--no-log` 也是全局的，见「操作日志」；`--json` 同样是全局的，见「JSON 输出」。
 

@@ -68,6 +68,10 @@ struct Journal {
     file: Option<File>,
     /// Recording paused from the shell (`log off`); the file stays open.
     paused: bool,
+    /// A sample of `watch` is running: it adds nothing to the line being
+    /// logged. Not the user's pause: a line refused meanwhile still ends
+    /// with its exit code, which its errors give it.
+    quiet: bool,
     current: Current,
 }
 
@@ -75,6 +79,7 @@ static JOURNAL: Mutex<Journal> = Mutex::new(Journal {
     path: None,
     file: None,
     paused: false,
+    quiet: false,
     current: Current::new(),
 });
 
@@ -110,6 +115,16 @@ fn day_format() -> &'static [BorrowedFormatItem<'static>] {
     FORMAT.get_or_init(|| {
         format_description::parse_borrowed::<1>("[year][month][day]").expect("a valid time format")
     })
+}
+
+/// `19:41:25.480`, the time of day on a line of `watch`.
+pub fn clock() -> String {
+    static FORMAT: OnceLock<Vec<BorrowedFormatItem<'static>>> = OnceLock::new();
+    let format = FORMAT.get_or_init(|| {
+        format_description::parse_borrowed::<1>("[hour]:[minute]:[second].[subsecond digits:3]")
+            .expect("a valid time format")
+    });
+    now().format(format).unwrap_or_default()
 }
 
 /// `20261203-194125`, for file names: they sort by time.
@@ -284,16 +299,29 @@ pub fn begin(line: &str, context: Option<String>) {
     });
 }
 
+/// Run `f` adding nothing to the line being logged. `watch` samples a
+/// command many times under one line, and says what it saw itself.
+pub fn unlogged<T>(f: impl FnOnce() -> T) -> T {
+    let was = with_journal(|journal| std::mem::replace(&mut journal.quiet, true));
+    let value = f();
+    with_journal(|journal| journal.quiet = was);
+    value
+}
+
 /// A result line of the current command, as printed for scripts.
 pub fn result(text: &str) {
-    with_journal(|journal| journal.current.results.push(text.to_string()));
+    with_journal(|journal| {
+        if !journal.quiet {
+            journal.current.results.push(text.to_string());
+        }
+    });
 }
 
 /// A block the command showed, such as a channel's status: one indented
 /// line under the command's, `Label=value  Label=value`.
 pub fn block(title: Option<&str>, rows: &[(&str, String)]) {
     with_journal(|journal| {
-        if journal.current.started.is_none() {
+        if journal.quiet || journal.current.started.is_none() {
             return;
         }
         let fields: Vec<String> = rows
@@ -324,7 +352,11 @@ pub fn paused() -> bool {
 
 /// An error reported for the current command.
 pub fn error(text: &str) {
-    with_journal(|journal| journal.current.errors.push(text.to_string()));
+    with_journal(|journal| {
+        if !journal.quiet {
+            journal.current.errors.push(text.to_string());
+        }
+    });
 }
 
 /// The exit code of the current command, which failed.
