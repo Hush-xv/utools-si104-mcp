@@ -6,7 +6,6 @@
 //! decode is an error.
 
 use crate::ui;
-use colored::Colorize;
 use si104::Error;
 
 /// SDK Guide section 8 error table (official meanings of the unified codes).
@@ -134,7 +133,7 @@ pub fn parse_rate(value: &str) -> Result<(u8, u32), String> {
 /// NO_POWER hint (fw=11), bus timeout hint (fw=8), completion_unknown
 /// warning, and the official meaning of the unified code.
 pub fn report_device_error(e: &Error, context: &str) {
-    let codes = ui::kv(&[
+    let codes = [
         ("code", format!("{} ({})", e.code, code_meaning(e.code))),
         ("backend", e.backend_code.to_string()),
         (
@@ -150,11 +149,9 @@ pub fn report_device_error(e: &Error, context: &str) {
             },
         ),
         ("completion_unknown", e.completion_unknown.to_string()),
-    ]);
-    eprintln!("{} [{context}] {}", "error:".red().bold(), e.message);
-    eprintln!("       {codes}");
-    crate::journal::error(&format!("[{context}] {}", e.message));
-    crate::journal::result(&codes);
+    ];
+    ui::error_report(&format!("[{context}] {}", e.message), &codes);
+    crate::journal::result(&ui::kv(&codes));
     match e.firmware_status {
         11 => ui::hint("NO_POWER - enable the shared VCC output first: si104 vcc --on"),
         8 => ui::hint(

@@ -28,6 +28,7 @@ use clap::builder::TypedValueParser;
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 use colored::Colorize;
+use serde_json::{json, Value};
 use si104::{Device, Error, I2cConfig, SpiConfig, ALL_INTERFACES};
 use std::io::IsTerminal;
 use std::path::Path;
@@ -76,6 +77,9 @@ pub struct Ctx {
     /// is a slave, `Some(false)` a master, `None` unknown. Only the shell
     /// sets it, for its prompt.
     pub role: Option<bool>,
+    /// `--json` at startup: each command of the session prints a JSON
+    /// object. A line's own `--json` adds to it.
+    pub json: bool,
 }
 
 /// Copyable examples shown at the end of `--help`.
@@ -207,6 +211,12 @@ pub struct Cli {
     /// (the interactive shell writes both by default)
     #[arg(long, global = true, conflicts_with_all = ["log", "log_file"])]
     pub no_log: bool,
+
+    /// Print one JSON object per command instead of text: its key=value
+    /// fields at the top level, titled blocks under "blocks", errors under
+    /// "errors". The commands only; the shell's own words stay text
+    #[arg(long, global = true)]
+    pub json: bool,
 
     /// Omit to enter the interactive shell
     #[command(subcommand)]
@@ -840,8 +850,8 @@ fn status_block(title: &str, raw: &[u8]) -> bool {
         Ok((rows, errors)) => {
             ui::block(Some(title), &rows);
             if errors > 0 {
-                println!(
-                    "Errors include NACKs: each address that does not acknowledge during a scan adds one."
+                ui::line(
+                    "Errors include NACKs: each address that does not acknowledge during a scan adds one.",
                 );
             }
             true
@@ -856,9 +866,9 @@ fn status_block(title: &str, raw: &[u8]) -> bool {
 /// `<hex_key>=... <size_key>=...`, plus an xxd-style dump from four bytes,
 /// so each byte can be matched to its register.
 fn print_data(hex_key: &str, size_key: &str, data: &[u8], base: u32) {
-    ui::result(&[
-        (hex_key, util::to_hex(data)),
-        (size_key, data.len().to_string()),
+    ui::result_json(&[
+        (hex_key, json!(util::to_hex(data))),
+        (size_key, json!(data.len())),
     ]);
     if data.len() >= 4 {
         ui::hexdump(base, data);
@@ -900,8 +910,7 @@ fn overview_parts(d: &Device) -> Vec<String> {
 }
 
 /// `overview_parts` on one line, for `info`.
-fn overview(d: &Device) -> String {
-    let parts = overview_parts(d);
+fn overview(parts: &[String]) -> String {
     let mut lines: Vec<String> = parts[..4]
         .iter()
         .map(|part| format!("iic {part}"))
@@ -941,6 +950,25 @@ pub fn run(cmd: Commands, ctx: &Ctx) -> CmdResult<()> {
                 })
                 .collect();
             let serial_width = serials.iter().map(String::len).max().unwrap_or(0) + 2;
+            // The document has them as records; the lines below are laid
+            // out in columns.
+            ui::record(
+                "adapters",
+                Value::Array(
+                    list.iter()
+                        .map(|u| {
+                            json!({
+                                // No serial number when another program has the adapter open.
+                                "serial": (!u.serial.is_empty()).then(|| u.serial.clone()),
+                                "vid": format!("{:04X}", u.vid),
+                                "pid": format!("{:04X}", u.pid),
+                                "bus": u.bus,
+                                "device": u.address,
+                            })
+                        })
+                        .collect(),
+                ),
+            );
             for (u, serial) in list.iter().zip(&serials) {
                 ui::result_line(&format!(
                     "{serial: <serial_width$}{:04X}:{:04X}  bus {}  device {}",
@@ -963,13 +991,18 @@ pub fn run(cmd: Commands, ctx: &Ctx) -> CmdResult<()> {
                 let i = dev(identity, "info")?;
                 // probe-rs `info`: one line, and point at --verbose. Under
                 // it, what the user usually wants to know first.
-                ui::result_line(&format!(
-                    "Detected adapter: {}, protocol {}",
+                let parts = overview_parts(&d);
+                let (model, protocol) = (
                     model_name(i.model),
-                    protocol.as_deref().unwrap_or("unknown")
-                ));
-                ui::result_line(&overview(&d));
-                println!("For more detailed information, run with the --verbose flag.");
+                    protocol.as_deref().unwrap_or("unknown"),
+                );
+                ui::result_line(&format!("Detected adapter: {model}, protocol {protocol}"));
+                ui::result_line(&overview(&parts));
+                ui::line("For more detailed information, run with the --verbose flag.");
+                ui::record("model", json!(model));
+                ui::record("protocol", json!(protocol));
+                ui::record("channels", json!(parts[..4]));
+                ui::record("vcc", json!(parts[4]));
             } else {
                 // Every query degrades on its own (parity with the MCP
                 // device_info).
@@ -994,7 +1027,7 @@ pub fn run(cmd: Commands, ctx: &Ctx) -> CmdResult<()> {
                     }
                 };
                 adapter.insert(3, protocol_row);
-                println!();
+                ui::line("");
                 ui::block(Some("Adapter"), &adapter);
                 match d.runtime(4) {
                     Ok(raw) if raw.len() % 4 == 0 => {
@@ -1004,10 +1037,10 @@ pub fn run(cmd: Commands, ctx: &Ctx) -> CmdResult<()> {
                             .iter()
                             .map(|word| u32::from_le_bytes(*word))
                             .collect();
-                        println!("Runtime counters (undocumented; referenced by position):");
+                        ui::line("Runtime counters (undocumented; referenced by position):");
                         for (index, row) in counters.chunks(8).enumerate() {
                             let start = index * 8;
-                            println!(
+                            ui::line(&format!(
                                 "  [{:02}..{:02}] {}",
                                 start,
                                 start + row.len() - 1,
@@ -1015,19 +1048,21 @@ pub fn run(cmd: Commands, ctx: &Ctx) -> CmdResult<()> {
                                     .map(u32::to_string)
                                     .collect::<Vec<_>>()
                                     .join(", ")
-                            );
+                            ));
                         }
+                        // The positions are all these have: the document keeps them in order.
+                        ui::record("runtime_counters", json!(counters));
                     }
                     Ok(raw) => {
                         ok = false;
-                        println!(
+                        ui::problem(&format!(
                             "Runtime counters: unavailable (invalid response length: {} bytes)",
                             raw.len()
-                        );
+                        ));
                     }
                     Err(e) => {
                         ok = false;
-                        println!("Runtime counters: unavailable ({e})");
+                        ui::problem(&format!("Runtime counters: unavailable ({e})"));
                     }
                 }
 
@@ -1038,7 +1073,7 @@ pub fn run(cmd: Commands, ctx: &Ctx) -> CmdResult<()> {
                             .map_err(|e| e.to_string())
                             .and_then(|raw| decode(&raw))
                     };
-                println!();
+                ui::line("");
                 ui::block(
                     Some("SPI"),
                     &[
@@ -1047,7 +1082,7 @@ pub fn run(cmd: Commands, ctx: &Ctx) -> CmdResult<()> {
                     ]
                     .concat(),
                 );
-                println!();
+                ui::line("");
                 ui::block(
                     Some(&format!("I2C channel {channel}")),
                     &[
@@ -1058,22 +1093,22 @@ pub fn run(cmd: Commands, ctx: &Ctx) -> CmdResult<()> {
                 );
                 match d.status(channel) {
                     Ok(status) => {
-                        println!();
+                        ui::line("");
                         ok &= status_block(&format!("I2C channel {channel} status"), &status);
                     }
                     Err(e) => {
                         ok = false;
-                        println!("I2C channel {channel} status: unavailable ({e})");
+                        ui::problem(&format!("I2C channel {channel} status: unavailable ({e})"));
                     }
                 }
                 match face(d.request(channel, 0x1F, &[]), util::vcc_rows) {
                     Ok(rows) => {
-                        println!();
+                        ui::line("");
                         ui::block(Some("VCC"), &rows);
                     }
                     Err(message) => {
                         ok = false;
-                        println!("VCC: {message}");
+                        ui::problem(&format!("VCC: {message}"));
                     }
                 }
                 if !ok {
@@ -1173,12 +1208,12 @@ pub fn run(cmd: Commands, ctx: &Ctx) -> CmdResult<()> {
             // would only say that nothing was read, which the command line
             // already says.
             if !tx.is_empty() && rx == 0 {
-                ui::result(&[("written_bytes", tx.len().to_string())]);
+                ui::result_json(&[("written_bytes", json!(tx.len()))]);
             } else {
                 print_data("rx_hex", "rx_bytes", &data, 0);
             }
             if let Some(v) = vcc {
-                println!();
+                ui::line("");
                 ui::block(
                     Some("VCC"),
                     &[
@@ -1233,18 +1268,13 @@ pub fn run(cmd: Commands, ctx: &Ctx) -> CmdResult<()> {
                     Err(e) => {
                         util::report_device_error(&e, &format!("scan aborted at 0x{addr:02X}"));
                         if !found.is_empty() {
-                            eprintln!(
+                            let before: Vec<String> =
+                                found.iter().map(|a| format!("0x{a:02X}")).collect();
+                            ui::record("found_before_abort", json!(before));
+                            ui::stderr_line(&format!(
                                 "  {}",
-                                format!(
-                                    "found before abort: {}",
-                                    found
-                                        .iter()
-                                        .map(|a| format!("0x{a:02X}"))
-                                        .collect::<Vec<_>>()
-                                        .join(" ")
-                                )
-                                .dimmed()
-                            );
+                                format!("found before abort: {}", before.join(" ")).dimmed()
+                            ));
                         }
                         return Err(1);
                     }
@@ -1254,15 +1284,15 @@ pub fn run(cmd: Commands, ctx: &Ctx) -> CmdResult<()> {
             *LAST_SCAN
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = found.clone();
-            ui::result(&[
-                ("found", found.len().to_string()),
-                ("addresses", addresses.join(" ")),
+            ui::result_json(&[
+                ("found", json!(found.len())),
+                ("addresses", json!(addresses)),
             ]);
             // Datasheets list 8-bit addresses; name both forms so one is
             // not typed where the other belongs. Shown, not logged: the
             // result line above already has every address.
             for address in &found {
-                println!("{}", util::address_forms(*address));
+                ui::line(&util::address_forms(*address));
             }
             if found.is_empty() {
                 // The result line says what happened; say what was scanned
@@ -1352,7 +1382,7 @@ pub fn run(cmd: Commands, ctx: &Ctx) -> CmdResult<()> {
                 d.i2c_transfer(channel, addr as u32, &tx, 0, false),
                 "register write",
             )?;
-            ui::result(&[("written_bytes", payload.len().to_string())]);
+            ui::result_json(&[("written_bytes", json!(payload.len()))]);
         }
 
         Commands::Slave {
@@ -1492,7 +1522,7 @@ pub fn run(cmd: Commands, ctx: &Ctx) -> CmdResult<()> {
                 ui::error(&format!(
                     "channel {channel} did not report the requested configuration (addr 0x{slave_addr:02X}, mode {slave_mode})"
                 ));
-                println!();
+                ui::line("");
                 status_block(&format!("I2C channel {channel}"), &st);
                 return Err(1);
             }
@@ -1509,11 +1539,11 @@ pub fn run(cmd: Commands, ctx: &Ctx) -> CmdResult<()> {
                 }
                 SlaveAction::Write => {
                     dev(d.i2c_slave_write(channel, &payload), "slave write")?;
-                    ui::result(&[("written_bytes", payload.len().to_string())]);
+                    ui::result_json(&[("written_bytes", json!(payload.len()))]);
                 }
                 SlaveAction::Push => {
                     dev(d.i2c_mailbox_push(channel, &payload), "mailbox push")?;
-                    ui::result(&[("pushed_bytes", payload.len().to_string())]);
+                    ui::result_json(&[("pushed_bytes", json!(payload.len()))]);
                 }
                 SlaveAction::Pop => {
                     let data = dev(d.i2c_mailbox_pop(channel, size), "mailbox pop")?;
@@ -1530,7 +1560,7 @@ pub fn run(cmd: Commands, ctx: &Ctx) -> CmdResult<()> {
             // its data: the block is the same before and after.
             if reconfigure {
                 let final_status = dev(d.status(channel), "status")?;
-                println!();
+                ui::line("");
                 if !status_block(&format!("I2C channel {channel}"), &final_status) {
                     return Err(1);
                 }
@@ -1643,7 +1673,7 @@ pub fn run(cmd: Commands, ctx: &Ctx) -> CmdResult<()> {
                 "spi configure",
             )?;
             dev(d.spi_tx_words(&words, 1), "spi tx words")?;
-            ui::result(&[("words", words.len().to_string())]);
+            ui::result_json(&[("words", json!(words.len()))]);
             // The SDK uses staged upload only above the direct SPI TX limit.
             ui::result(&[(
                 "transfer",
@@ -1654,22 +1684,21 @@ pub fn run(cmd: Commands, ctx: &Ctx) -> CmdResult<()> {
         Commands::SpiStatus => {
             let d = open_device(ctx)?;
             let raw = dev(d.spi_tx_status(), "spi tx_status")?;
-            println!();
+            ui::line("");
             if !util::show(Some("Long send"), util::tx_status_rows(&raw)) {
                 return Err(1);
             }
             // The record is the adapter's, not this run's: nothing on the bus
             // or in the reply says how old it is.
-            println!(
-                "The adapter keeps this record until it restarts or a long send begins, so it may be from an earlier run."
+            ui::line(
+                "The adapter keeps this record until it restarts or a long send begins, so it may be from an earlier run.",
             );
         }
 
         Commands::SpiAbort => {
             let d = open_device(ctx)?;
             dev(d.spi_abort(), "spi abort")?;
-            println!("{}", "aborted".dimmed());
-            journal::result("aborted");
+            ui::result_dimmed("aborted");
         }
 
         Commands::Raw {
@@ -1704,6 +1733,27 @@ pub fn run(cmd: Commands, ctx: &Ctx) -> CmdResult<()> {
         }
     }
     Ok(())
+}
+
+/// Run a command with its output as asked for: text, or with `--json` one
+/// document built from what it showed. The exit code is the command's.
+pub fn run_reported(cmd: Commands, ctx: &Ctx, json: bool) -> i32 {
+    if !json {
+        return run(cmd, ctx).err().unwrap_or(0);
+    }
+    let (result, captured) = ui::capture(|| run(cmd, ctx));
+    let code = result.err().unwrap_or(0);
+    let document = ui::document(&captured, code == 0, code);
+    #[cfg(debug_assertions)]
+    eprintln!(
+        "[debug] run_reported: groups={} results={} errors={} hints={} exit={code}",
+        captured.groups.len(),
+        captured.results.len(),
+        captured.errors.len(),
+        captured.hints.len()
+    );
+    println!("{document}");
+    code
 }
 
 fn generate_completions(shell: Shell) {
@@ -1856,12 +1906,13 @@ fn main() {
         bus_hz: settings.bus_hz,
         addr: None,
         role: None,
+        json: cli.json,
     };
     start_journal(&cli, &ctx, typed);
     let code = match cli.command {
         Some(cmd) => {
             journal::begin(&command_line(std::env::args().skip(1)), None);
-            let code = run(cmd, &ctx).err().unwrap_or(0);
+            let code = run_reported(cmd, &ctx, ctx.json);
             if code != 0 {
                 journal::exit(code);
             }
@@ -2023,6 +2074,18 @@ mod cli_tests {
     }
 
     #[test]
+    fn json_is_a_global_flag_read_before_or_after_the_command() {
+        let json = |args: &[&str]| {
+            Cli::try_parse_from(std::iter::once("si104").chain(args.iter().copied()))
+                .unwrap()
+                .json
+        };
+        assert!(json(&["--json", "scan"]));
+        assert!(json(&["read", "--reg", "0x20", "--json"]));
+        assert!(!json(&["scan"]));
+    }
+
+    #[test]
     fn no_log_cannot_be_combined_with_logging_options() {
         assert!(Cli::try_parse_from(["si104", "--no-log", "--log", "config"]).is_err());
         assert!(
@@ -2123,6 +2186,7 @@ mod cli_tests {
             bus_hz: 250_000,
             addr: None,
             role: None,
+            json: false,
         };
         assert_eq!(
             config_rows(&ctx, Some(Path::new("C:/cfg/si104.toml"))),
