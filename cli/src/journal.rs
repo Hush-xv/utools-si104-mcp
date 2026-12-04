@@ -35,7 +35,7 @@ const MAX_LOG_FILES: usize = 20;
 const USAGE_ERROR: i32 = 2;
 
 /// The command being logged, from `begin` to `finish`.
-struct Current {
+pub(crate) struct Current {
     line: String,
     started: Option<Instant>,
     /// What unqualified commands act on (the shell's session).
@@ -381,6 +381,17 @@ pub fn note(text: &str) {
     });
 }
 
+/// Set the line being logged aside while the lines of a `source`d file are
+/// logged each on their own; `restore` puts it back, in time for its own
+/// outcome.
+pub fn suspend() -> Current {
+    with_journal(|journal| std::mem::replace(&mut journal.current, Current::new()))
+}
+
+pub fn restore(set_aside: Current) {
+    with_journal(|journal| journal.current = set_aside);
+}
+
 /// One log line: the time, the outcome, the duration, the typed line, then
 /// the result lines and the errors.
 fn record(time: &str, started: Instant, current: &Current) -> String {
@@ -418,8 +429,17 @@ mod tests {
         }
     }
 
+    /// The journal is one for the process: tests that write a log line
+    /// take turns.
+    fn turn() -> std::sync::MutexGuard<'static, ()> {
+        crate::JOURNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     #[test]
     fn a_command_takes_its_blocks_and_a_pause_stops_the_writing() {
+        let _turn = turn();
         let path = std::env::temp_dir().join(format!("si104-journal-{}.log", std::process::id()));
         let _ = fs::remove_file(&path);
         start(&path, &[("serial", "auto".to_string())]);
@@ -465,6 +485,42 @@ mod tests {
                 .iter()
                 .any(|line| line.contains("  exit 2  ") && line.contains("error: nope")),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn a_sourced_file_logs_its_lines_under_its_own_line() {
+        let _turn = turn();
+        let path = std::env::temp_dir().join(format!("si104-source-{}.log", std::process::id()));
+        let _ = fs::remove_file(&path);
+        start(&path, &[]);
+        begin(
+            "source half.si104",
+            Some("iic 0, addr -, 100 kHz".to_string()),
+        );
+        let own_line = suspend();
+        begin("rate 9k", Some("iic 0, addr -, 100 kHz".to_string()));
+        error("rate must be 10k..1m");
+        assert_eq!(finish(), Some(USAGE_ERROR));
+        restore(own_line);
+        exit(USAGE_ERROR);
+        assert_eq!(finish(), Some(USAGE_ERROR));
+        start(Path::new("/no-such-dir/si104.log"), &[]);
+
+        let text = fs::read_to_string(&path).unwrap();
+        let _ = fs::remove_file(&path);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3, "{text}");
+        // The line of the file comes first; the `source` closes over it.
+        assert!(
+            lines[1].contains("  rate 9k  (iic 0, addr -, 100 kHz)  error: rate must"),
+            "{}",
+            lines[1]
+        );
+        assert!(
+            lines[2].contains("  exit 2  ") && lines[2].contains("  source half.si104  "),
+            "{}",
+            lines[2]
         );
     }
 

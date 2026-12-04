@@ -24,7 +24,7 @@ type Shell = Editor<ShellCompleter, DefaultHistory>;
 
 /// Words that only exist inside the shell, with the one-line description
 /// shown as a hint after the word.
-const SHELL_WORDS: [(&str, &str); 9] = [
+const SHELL_WORDS: [(&str, &str); 11] = [
     ("help", "List commands; `help quickstart` shows examples"),
     ("clear", "Clear the screen"),
     (
@@ -47,6 +47,11 @@ const SHELL_WORDS: [(&str, &str); 9] = [
         "addr",
         "Show the target device address, or set it, e.g. `addr 0x45`",
     ),
+    (
+        "source",
+        "Run the lines of a file in this session, e.g. `source init.si104`",
+    ),
+    ("sleep", "Wait, e.g. `sleep 200ms` or `sleep 1s`"),
     (
         "log",
         "Show where the operation log goes; `log off` pauses it, `log open` opens it",
@@ -300,6 +305,8 @@ fn print_command_help() {
             vec![
                 word("adapter [N|SERIAL|auto]", "Show or set the session adapter"),
                 word("profile [NAME|none]", "Show or set the session profile"),
+                word("source FILE", "Run the lines of a file in this session"),
+                word("sleep DURATION", "Wait, e.g. `sleep 200ms` or `sleep 1s`"),
                 word(
                     "log [on|off|open]",
                     "Show, pause, resume or open the operation log",
@@ -483,6 +490,11 @@ fn complete(
             }
             None if name == "log" && before.len() == 1 => {
                 for value in ["off", "on", "open"] {
+                    texts.push((value.into(), value.into(), value.into()));
+                }
+            }
+            None if name == "sleep" && before.len() == 1 => {
+                for value in ["1s", "200ms"] {
                     texts.push((value.into(), value.into(), value.into()));
                 }
             }
@@ -780,6 +792,10 @@ fn refresh_role(ctx: &mut Ctx) {
 /// Commands that can change the prompt's role without changing its target.
 fn may_change_session_role(line: &str) -> bool {
     let first = line.split_whitespace().next();
+    // Whatever the lines of a file did is looked at once it has run.
+    if first == Some("source") {
+        return true;
+    }
     if !matches!(first, Some("slave" | "recover" | "adapter")) {
         return false;
     }
@@ -1285,8 +1301,35 @@ fn profile_command(parts: &[&str], ctx: &mut Ctx, config: &crate::config::Config
     }
 }
 
+/// What running one line led to: its exit code when it failed, and whether
+/// it said `exit`.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Outcome {
+    pub code: Option<i32>,
+    pub quit: bool,
+}
+
+/// Run one typed or scripted line and write its log line. A file run by
+/// `source` goes through here line by line as well.
+pub fn execute(line: &str, ctx: &mut Ctx, config: &crate::config::Config) -> Outcome {
+    // Reading help and clearing the screen are not operations.
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let logged = !matches!(words.first(), Some(&"help" | &"clear")) && !words.contains(&"--help");
+    if logged {
+        crate::journal::begin(line, Some(session_label(ctx)));
+    }
+    let quit = builtin(line, ctx, config);
+    #[cfg(debug_assertions)]
+    eprintln!("[debug] shell::execute: `{line}` logged={logged} quit={quit}");
+    Outcome {
+        // Every failed line ends the same way, whoever reported it.
+        code: logged.then(crate::journal::finish).flatten(),
+        quit,
+    }
+}
+
 /// Handles the shell words and returns true when the shell should exit.
-fn builtin(line: &str, ctx: &mut Ctx, rl: &mut Shell, config: &crate::config::Config) -> bool {
+fn builtin(line: &str, ctx: &mut Ctx, config: &crate::config::Config) -> bool {
     let words = match split_command_line(line) {
         Ok(words) => words,
         Err(message) => {
@@ -1309,15 +1352,16 @@ fn builtin(line: &str, ctx: &mut Ctx, rl: &mut Shell, config: &crate::config::Co
                 ui::error("usage: help quickstart");
             }
         }
-        Some("clear") if parts.len() == 1 => {
-            let _ = rl.clear_screen();
-        }
+        // The loop that reads the lines clears the screen; a script has none.
+        Some("clear") if parts.len() == 1 => {}
         Some("clear") => ui::error("usage: clear"),
         Some("adapter") => adapter_command(&parts, ctx),
         Some("profile") => profile_command(&parts, ctx, config),
         Some("rate") => rate_command(&parts, ctx),
         Some("addr") => addr_command(&parts, ctx),
         Some("log") => log_command(&parts),
+        Some("source") => crate::script::source(&parts, ctx, config),
+        Some("sleep") => crate::script::sleep(&parts),
         Some("read") => read_command(&parts, ctx),
         Some("write") => write_command(&parts, ctx),
         Some("channel") => match parts.as_slice() {
@@ -1435,26 +1479,21 @@ pub fn repl(mut ctx: Ctx, config: crate::config::Config, keep_history: bool) -> 
             continue;
         }
         let _ = rl.add_history_entry(line.as_str());
-        // Reading help and clearing the screen are not operations.
-        let words: Vec<&str> = line.split_whitespace().collect();
-        let logged =
-            !matches!(words.first(), Some(&"help" | &"clear")) && !words.contains(&"--help");
-        if logged {
-            crate::journal::begin(&line, Some(session_label(&ctx)));
+        // Clearing the screen is no operation; the editor does it here.
+        if line == "clear" {
+            let _ = rl.clear_screen();
         }
         let previous_target = (ctx.serial.clone(), ctx.channel);
         let may_change_role = may_change_session_role(&line);
-        let quit = builtin(&line, &mut ctx, &mut rl, &config);
-        if logged {
-            // Every failed line ends the same way, whoever reported it.
-            // Piped scripts read the marker; an interactive prompt hides it.
-            let failed = crate::journal::finish();
-            if piped {
-                if let Some(code) = failed {
-                    eprintln!("{}", format!("(exit code {code})").dimmed());
-                }
+        let outcome = execute(&line, &mut ctx, &config);
+        // Piped scripts read the marker; an interactive prompt hides it.
+        if piped {
+            if let Some(code) = outcome.code {
+                eprintln!("{}", format!("(exit code {code})").dimmed());
             }
         }
+        // Ctrl+C stopped the line that was running; the shell goes on.
+        crate::interrupt::acknowledge();
         // Appended line by line: closing the window runs no cleanup, and a
         // second shell must not overwrite this one's input.
         if let Some(path) = history.as_ref() {
@@ -1467,7 +1506,7 @@ pub fn repl(mut ctx: Ctx, config: crate::config::Config, keep_history: bool) -> 
                 history = None;
             }
         }
-        if quit {
+        if outcome.quit {
             break;
         }
         if may_change_role || previous_target != (ctx.serial.clone(), ctx.channel) {
@@ -1579,6 +1618,8 @@ mod tests {
         ));
         assert!(may_change_session_role("adapter auto"));
         assert!(!may_change_session_role("adapter"));
+        // Whatever a file's lines did is looked at once it has run.
+        assert!(may_change_session_role("source init.si104"));
     }
 
     /// (replacement start, replacements) for completing at the end of `line`.
@@ -1629,6 +1670,7 @@ mod tests {
         assert_eq!(complete_at_end("rate 4").1, vec!["400k"]);
         assert_eq!(complete_at_end("rate ").1, vec!["100k", "1m", "400k"]);
         assert_eq!(complete_at_end("log ").1, vec!["off", "on", "open"]);
+        assert_eq!(complete_at_end("sleep ").1, vec!["1s", "200ms"]);
         // Profiles come from the configuration file; `none` is always offered.
         assert_eq!(complete_at_end("profile ").1, vec!["none"]);
         let profiles = ["fast".to_string(), "lab".to_string()];

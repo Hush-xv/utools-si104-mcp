@@ -391,6 +391,56 @@ else
     fail=$((fail + 1))
 fi
 
+echo "== scripts (--script, source, sleep)"
+# Files of shell lines. CRLF and a comment, as a file written on Windows
+# has them. The slave's mode is spelled out: a channel that is a slave
+# already keeps the mode it has.
+scd=$(mktemp -d)
+printf '# the far end of the loopback\r\nchannel 2\r\nslave configure 0x50 --slave-mode raw\r\nslave write cafebabe\r\nchannel 0\r\naddr 0x50\r\nsleep 50ms\r\nscan\r\nread 0x20 4\r\n' > "$scd/init.si104"
+printf 'channel 2\nslave write deadbeef --slave-mode raw\naddr 0x99\nchannel 3\n' > "$scd/half.si104"
+printf 'source %s/init.si104\n' "$scd" > "$scd/outer.si104"
+printf 'channel 1\nsleep 3s\nchannel 3\n' > "$scd/wait.si104"
+check "script: every line runs, CRLF and comments included" 0 'channel = 2;;written_bytes=4;;found=1  addresses=0x50;;data_hex=cafebabe  size=4' \
+    --no-log --script "$scd/init.si104"
+check_not "script: a failing line stops the file and names it" 2 'half.si104:3: stopped at .addr 0x99. \(exit code 2\)' 'channel = 3' \
+    --no-log --script "$scd/half.si104"
+check "script: a missing file is a usage error" 2 'cannot read .*nope.si104: no such file or folder' --no-log --script "$scd/nope.si104"
+check "script: a script cannot source another" 2 'a script cannot run another script;;outer.si104:1: stopped at' --no-log --script "$scd/outer.si104"
+check "script: --script takes no command" 2 'takes no command' --script "$scd/init.si104" scan
+check_not "script: only the lines' own output is on stdout" 0 'found=1  addresses=0x50' 'init.si104' --no-log --script "$scd/init.si104"
+shell_check "source leaves the session as its file set it" 'written_bytes=4.*channel = 0.*addr = 0x50' \
+    "source $scd/init.si104" "channel" "addr"
+shell_check "a sourced file cannot source another" 'a script cannot run another script.*\(exit code 2\)' "source $scd/outer.si104"
+shell_check "sleep needs a unit" 'a duration needs a unit.*\(exit code 2\)' "sleep 50ms" "sleep 5"
+check "sleep is a shell word only, not a one-shot command" 2 "unrecognized subcommand 'sleep'" sleep 1s
+# Ctrl+C stops the line that runs; a script ends with it. A Windows console
+# gets Ctrl+C as an event a script cannot send, so only POSIX is checked.
+case "$(uname -s)" in
+    Linux* | Darwin*)
+        "$X" --no-log --script "$scd/wait.si104" > "$scd/wait.out" 2>&1 &
+        waiter=$!
+        sleep 1
+        kill -INT "$waiter" 2>/dev/null
+        wait "$waiter"
+        rc=$?
+        if [ "$rc" = 130 ] && grep -q -E 'wait.si104:2: stopped at .sleep 3s. \(exit code 130\)' "$scd/wait.out" &&
+           ! grep -q 'channel = 3' "$scd/wait.out"; then
+            echo "ok   Ctrl+C stops a script at the line it was on (exit code 130)"
+            pass=$((pass + 1))
+        else
+            echo "FAIL Ctrl+C stops a script at the line it was on: rc=$rc, want 130"
+            sed 's/^/     | /' "$scd/wait.out"
+            fail=$((fail + 1))
+        fi
+        ;;
+    *)
+        echo "skip Ctrl+C stops a script: this platform cannot send SIGINT to the executable"
+        ;;
+esac
+rm -rf "$scd"
+# What follows needs the register slave the earlier sections used.
+check "script: the register slave again for what follows" 0 'Logic mode +register' slave --channel 2 --action configure --addr 0x45 --slave-mode 2
+
 echo "== SPI loopback (D0 <-> D1)"
 check "8-bit words"                      0 'rx_hex=a55ac35c  rx_bytes=4'     spi --tx a55ac35c --rx 4
 check "16-bit words"                     0 'rx_hex=a55ac35c  rx_bytes=4'     spi --tx a55ac35c --rx 4 --bits 16

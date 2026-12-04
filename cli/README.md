@@ -87,6 +87,8 @@ SI104 iic 2 M @0x45 400 kHz>
   - `read REG [SIZE]`：读目标器件的寄存器，等同于 `read --reg REG --size SIZE`，`SIZE` 省略时为 1；后面可接 `--address`、`--rate` 等选项。
   - `write REG DATA`：写目标器件的寄存器，等同于 `write --reg REG --data DATA`；后面可接 `--address`、`--rate` 等选项。
   - `log [on|off|open]`：单独 `log` 显示日志文件的路径；`log off` 暂停记录，`log on` 恢复，`log open` 用系统默认程序打开日志文件。
+  - `source FILE`：在当前会话里执行一个脚本文件，见「脚本」。
+  - `sleep DURATION`：等待，例如 `sleep 200ms`、`sleep 1s`、`sleep 1.5s`。
   - `clear`：清屏。
   - `help`：按用途分组显示命令；`help quickstart` 查看常用操作示例；`help scan` 查看该命令的完整参数帮助。
   - `exit`（或 `quit`、`q`）：退出。
@@ -94,6 +96,40 @@ SI104 iic 2 M @0x45 400 kHz>
 命令出错时 shell 打印 `(exit code N)` 并继续运行，无论是设备出错、参数写错、命令拼错，还是 `read` 没设 `addr` 这类被拒绝的行。输入历史保存在 `%LOCALAPPDATA%\utools\si104\data\history`，下次打开 shell 时 ↑ 键能翻到之前敲过的命令；多个 shell 会话会追加各自的新命令，保存失败时会提示。敲过的每条命令和它的结果还会写进操作日志，见「操作日志」。两者都可以用 `si104 --no-log` 关掉。用管道把命令喂给 shell（脚本用法）时不保存输入历史，操作日志写进当天的文件，见「操作日志」。
 
 `--profile` 在启动 shell 时生效；在 shell 里写到命令后面（如 `scan --profile lab`）会提示改用 `profile NAME` 切换当前会话。只输入 `--serial X` 而不带命令时不会改变会话，只提示给出一条命令。`comp` 是给外部终端用的，在 shell 里输入它只提示到外部运行，不会把脚本刷进会话。
+
+## 脚本（`--script`、`source`、`sleep`）
+
+把 shell 里的命令一行一条写进文件，就是脚本：
+
+```bat
+si104 --script init.si104
+```
+
+```
+# init.si104：把回环台架的另一端配成从机，再从这一端读它
+channel 2
+slave configure 0x42
+slave write cafebabe
+channel 0
+addr 0x42
+sleep 200ms
+scan
+read 0x20 4
+```
+
+- **一行一条**：每行就是交互 shell 里的一条命令，`channel`、`addr`、`read REG SIZE`、`slave configure ADDR` 这些短写法都能用。空行和 `#` 开头的整行是注释；Windows 的 CRLF 换行和记事本加的 UTF-8 BOM 都认。
+- **出错即停**：任何一行失败，文件就停在这一行，标准错误上给出 `文件:行号`，进程以那一行的退出码结束（1 设备错误，2 参数错误）。每一行都成功时退出码是 0，批处理里可以用 `&&` 把几个脚本串起来。
+
+```
+error: invalid argument: --address is required (in the interactive shell, `addr 0x45` sets a default)
+init.si104:7: stopped at `read 0x20 4` (exit code 2)
+```
+
+- **shell 里 `source FILE`**：在当前会话里执行文件，文件对 `channel`、`addr`、`rate` 的改动在文件跑完后保留。脚本不能再 `source` 别的脚本。文件里的 `exit` 只结束这个文件，不退出 shell；`clear` 在文件里不起作用。
+- **`sleep DURATION`**：必须带单位。`sleep 5` 会报错，因为看不出是 5 毫秒还是 5 秒。它是 shell 里的词，单发命令没有它。
+- **Ctrl+C**：中断正在跑的那一行。`sleep` 和 `watch` 立刻停下，这一行的退出码是 130，脚本随之停止；交互 shell 回到提示符，不会退出。正在进行的 USB 事务会先做完，所以 Ctrl+C 在两条命令之间生效。
+- **操作日志**：文件里的每一行各记一条，`source` 自己那一行记在它们后面，耗时是整个文件的总和。`si104 --script` 按自动化对待：日志写进当天的文件（`si104-20261204.log`），不保存输入历史，`--no-log` 可以关掉。
+- **现成的脚本素材**：输入历史文件逐行保存了敲过的每条命令，复制一份、删掉不要的行就是一个脚本。
 
 ## 单发命令
 
