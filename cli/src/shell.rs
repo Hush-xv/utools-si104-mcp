@@ -4,6 +4,7 @@
 //! `exit`). The prompt shows the session channel and its role.
 
 use std::borrow::Cow;
+use std::io::IsTerminal;
 
 use clap::{ArgAction, CommandFactory, Parser, ValueEnum};
 use colored::Colorize;
@@ -376,22 +377,16 @@ fn print_quickstart() {
             .cyan()
     );
     let loopback = [
+        ("channel 2", "The far end becomes the session"),
+        ("slave configure 0x42", "A slave at 0x42 on channel 2"),
+        ("slave write cafebabe", "What a master will read from it"),
+        ("channel 0", "Back to the near end"),
+        ("addr 0x42", "Talk to that device"),
+        ("scan", "finds 0x42"),
+        ("read 0x20 4", "reads cafebabe"),
         (
-            "slave --channel 2 --action configure --addr 0x42",
-            "A slave at 0x42 on channel 2",
-        ),
-        (
-            "slave --channel 2 --action write --data cafebabe",
-            "What a master will read from it",
-        ),
-        ("scan --channel 0", "finds 0x42"),
-        (
-            "i2c --channel 0 --address 0x42 --rx 4",
-            "reads cafebabe",
-        ),
-        (
-            "i2c --channel 0 --address 0x42 --tx 11223344",
-            "writes to it; `slave --channel 2 --action read --size 4` returns that, read it before scanning",
+            "write 0x20 11223344",
+            "writes to it; `channel 2`, `slave read 4` returns that, read it before scanning",
         ),
     ];
     let width = loopback
@@ -813,6 +808,10 @@ fn may_change_session_role(line: &str) -> bool {
 }
 
 fn dispatch(parts: &[&str], ctx: &Ctx) {
+    let parts: Vec<&str> = match parts.first() {
+        Some(&"slave") => slave_args(parts).unwrap_or_else(|| parts.to_vec()),
+        _ => parts.to_vec(),
+    };
     let args = std::iter::once("si104").chain(parts.iter().copied());
     match Cli::try_parse_from(args) {
         Ok(cli) => {
@@ -1017,11 +1016,14 @@ fn addr_command(parts: &[&str], ctx: &mut Ctx) {
             None => println!("addr = (none); set one with `addr 0x45`"),
         },
         [_, value] => match crate::util::parse_int(value) {
-            Ok(address) if address <= 0x3FF => {
+            Ok(address) if address <= 0x7F => {
                 ctx.addr = Some(address);
                 println!("addr = {address:#04x}");
             }
-            _ => ui::error("addr must be a device address, 0..0x3ff, e.g. `addr 0x45`"),
+            Ok(address) if address <= 0x3FF => ui::error(&format!(
+                "{address:#04x} needs 10-bit addressing; this shell session is 7-bit (run the one-shot `si104 read --address {address:#x} --addr10` for that)"
+            )),
+            _ => ui::error("addr must be a device address, 0..0x7f, e.g. `addr 0x45`"),
         },
         _ => ui::error("usage: addr [ADDRESS]"),
     }
@@ -1038,6 +1040,40 @@ fn has_addr(ctx: &Ctx, form: &str) -> bool {
         ));
     }
     !missing
+}
+
+/// Shell shorthand for `slave`: positionals in place of the one-shot flags,
+/// so `slave configure 0x42`, `slave write cafebabe`, `slave read 4`,
+/// `slave push cafe` and `slave pop 4` read like the other short forms.
+/// Lines that start with a flag pass through untouched for clap to parse.
+fn slave_args<'a>(parts: &'a [&'a str]) -> Option<Vec<&'a str>> {
+    let [command, action, tail @ ..] = parts else {
+        return None;
+    };
+    if action.starts_with("--") {
+        return None;
+    }
+    let (value_option, takes_value) = match *action {
+        "configure" => ("--addr", true),
+        "write" | "push" => ("--data", true),
+        "read" | "pop" => ("--size", false),
+        _ => return None,
+    };
+    let mut args = vec![*command, "--action", *action];
+    if takes_value {
+        let value = tail.first()?;
+        if value.starts_with("--") {
+            return None;
+        }
+        args.extend([value_option, *value]);
+        args.extend_from_slice(&tail[1..]);
+    } else if let Some(size) = tail.first().filter(|value| !value.starts_with("--")) {
+        args.extend(["--size", *size]);
+        args.extend_from_slice(&tail[1..]);
+    } else {
+        args.extend_from_slice(tail);
+    }
+    Some(args)
 }
 
 /// Turn the leading positional values into clap options while keeping any
@@ -1386,6 +1422,7 @@ pub fn repl(mut ctx: Ctx, config: crate::config::Config, keep_history: bool) -> 
     }
     let profiles: Vec<String> = config.profiles.keys().cloned().collect();
     rl.set_helper(Some(ShellCompleter { profiles }));
+    let piped = !std::io::stdin().is_terminal();
     loop {
         let (plain, styled) = prompt(&ctx);
         let line = match rl.readline(&(plain.as_str(), styled.as_str())) {
@@ -1417,8 +1454,12 @@ pub fn repl(mut ctx: Ctx, config: crate::config::Config, keep_history: bool) -> 
         let quit = builtin(&line, &mut ctx, &mut rl, &config);
         if logged {
             // Every failed line ends the same way, whoever reported it.
-            if let Some(code) = crate::journal::finish() {
-                eprintln!("{}", format!("(exit code {code})").dimmed());
+            // Piped scripts read the marker; an interactive prompt hides it.
+            let failed = crate::journal::finish();
+            if piped {
+                if let Some(code) = failed {
+                    eprintln!("{}", format!("(exit code {code})").dimmed());
+                }
             }
         }
         // Appended line by line: closing the window runs no cleanup, and a
@@ -1691,6 +1732,33 @@ mod tests {
         // Out of range leaves the address alone.
         addr_command(&["addr", "0x400"], &mut ctx);
         assert_eq!(ctx.addr, Some(0x45));
+        // 10-bit-only values are refused in a 7-bit session, address untouched.
+        addr_command(&["addr", "0x99"], &mut ctx);
+        assert_eq!(ctx.addr, Some(0x45));
+    }
+
+    #[test]
+    fn slave_positionals_translate_to_flags() {
+        assert_eq!(
+            slave_args(&["slave", "configure", "0x42"]).unwrap(),
+            vec!["slave", "--action", "configure", "--addr", "0x42"]
+        );
+        assert_eq!(
+            slave_args(&["slave", "write", "cafebabe"]).unwrap(),
+            vec!["slave", "--action", "write", "--data", "cafebabe"]
+        );
+        assert_eq!(
+            slave_args(&["slave", "read", "4"]).unwrap(),
+            vec!["slave", "--action", "read", "--size", "4"]
+        );
+        assert_eq!(
+            slave_args(&["slave", "pop"]).unwrap(),
+            vec!["slave", "--action", "pop"]
+        );
+        // Flag-style lines pass through untouched.
+        assert!(
+            slave_args(&["slave", "--action", "configure", "--addr", "0x42"]).is_none()
+        );
     }
 
     /// (insertable, shown text) of the hint for `line`.
