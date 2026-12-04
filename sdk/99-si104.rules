@@ -1,0 +1,3 @@
+# Optional Linux access rule. Install explicitly and reconnect/reload rules.
+# Access is granted to the active local user through uaccess.
+SUBSYSTEM=="usb", ATTR{idVendor}=="34b7", ATTR{idProduct}=="e481", TAG+="uaccess"

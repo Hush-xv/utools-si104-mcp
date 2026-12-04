@@ -1,0 +1,5 @@
+@PACKAGE_INIT@
+include("${CMAKE_CURRENT_LIST_DIR}/si104Targets.cmake")
+if(NOT TARGET si104::sdk)
+  add_library(si104::sdk ALIAS si104::si104_sdk)
+endif()

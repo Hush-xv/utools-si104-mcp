@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.20)
+project(si104_customer_example LANGUAGES CXX)
+find_package(si104 CONFIG REQUIRED)
+add_executable(si104_cpp_example spi.cpp)
+target_link_libraries(si104_cpp_example PRIVATE si104::sdk)

@@ -1,0 +1,13 @@
+{
+  "product": "UTools-SI104 SDK",
+  "sdk_version": "1.0.5",
+  "abi_version": "1.0",
+  "platforms": [
+    "windows-x64",
+    "linux-x64"
+  ],
+  "documents": [
+    "UTools-SI104_SDK_Guide_v1.0.5.pdf",
+    "UTools-SI104_Integration_Guide_v1.3.pdf"
+  ]
+}
