@@ -1004,17 +1004,19 @@ pub fn run(cmd: Commands, ctx: &Ctx) -> CmdResult<()> {
                             .iter()
                             .map(|word| u32::from_le_bytes(*word))
                             .collect();
-                        println!("Runtime counters:");
-                        for row in counters.chunks(8) {
+                        println!("Runtime counters (undocumented; referenced by position):");
+                        for (index, row) in counters.chunks(8).enumerate() {
+                            let start = index * 8;
                             println!(
-                                "  {}",
+                                "  [{:02}..{:02}] {}",
+                                start,
+                                start + row.len() - 1,
                                 row.iter()
                                     .map(u32::to_string)
                                     .collect::<Vec<_>>()
                                     .join(", ")
                             );
                         }
-                        println!("  (the SDK Guide names these counters only by their position)");
                     }
                     Ok(raw) => {
                         ok = false;

@@ -62,14 +62,6 @@ const OPTION: &str = "\x1b[36m"; // an option that exists
 const UNKNOWN: &str = "\x1b[31m"; // matches no command or option
 const FAINT: &str = "\x1b[2m";
 
-const LOGO: [&str; 5] = [
-    r"  ____ ___ _  ___  _  _",
-    r" / ___|_ \_/ |/ _ \| || |",
-    r" \___ \| || | | | | | || |_",
-    r"  ___) | || | |_| |__   _|",
-    r" |____/___|_|\___/   |_|",
-];
-
 /// A completion candidate before filtering: sort key, replacement, display.
 type SortKey = (String, String, String);
 
@@ -662,10 +654,7 @@ fn highlight(line: &str) -> String {
 }
 
 fn banner(ctx: &Ctx) {
-    for line in LOGO {
-        println!("{}", line.bold().cyan());
-    }
-    println!("  {}", "USB-to-I2C/SPI Adapter Debug CLI".bold());
+    println!("{}  {}", "SI104 CLI".bold().cyan(), "USB-to-I2C/SPI Adapter Debug Shell");
     println!();
 
     let mut rows = vec![
