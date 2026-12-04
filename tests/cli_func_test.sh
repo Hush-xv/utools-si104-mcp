@@ -182,6 +182,7 @@ check "spi timeout zero"                 2 'timeout must be 1..60000'         sp
 check "long-send timeout too large"      2 'timeout must be 1..60000'         spitx --tx deadbeef --timeout 70000
 check "10-bit address without --addr10"  2 'address must be 0..127'           i2c --address 0x80 --rx 1
 check "a 10-bit address gets the way out" 2 'this is a 10-bit address; add --addr10' read --address 0x155 --reg 0x20
+check "an 8-bit address from a datasheet names its 7-bit form" 2 'use 0x42 \(0x84 W, 0x85 R\);;otherwise this is a 10-bit address; add --addr10' read --address 0x84 --reg 0x20
 check "raw interface out of range"       2 'interface must be 0..5'           raw --interface 7 --command 0x1F
 check "i2c read over the cap"            2 'rx must be 0..512'                i2c --address 0x42 --rx 513
 check "no address outside the shell"     2 'address is required'              read --reg 0x20
@@ -202,6 +203,7 @@ echo "== I2C raw slave on ch2, master on ch0"
 ch2_dirty=1
 check "configure raw slave 0x42"         0 'Role +slave;;Initialized +yes;;Address +0x42' slave --channel 2 --action configure --addr 0x42
 check "scan finds it"                    0 'found=1  addresses=0x42'          scan
+check "scan names the 8-bit read and write forms" 0 '^0x42 \(0x84 W\) \(0x85 R\)$' scan
 check "scan example: one range with the device" 0 'found=1  addresses=0x42'  scan --first 0x40 --last 0x4f
 check "scan example: one range without it"     0 'found=0  addresses='      scan --first 0x20 --last 0x2f
 check "scan at 400 kHz (--rate)"        0 'found=1  addresses=0x42'          scan --rate 400k

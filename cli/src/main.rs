@@ -715,8 +715,8 @@ fn check_i2c_args(
         let code = bad_arg(format!(
             "address must be 0..{limit} with {bits}-bit addressing, got {address:#x}"
         ));
-        if !addr10 && address <= 1023 {
-            ui::hint("this is a 10-bit address; add --addr10");
+        if let Some(hint) = util::address_hint(address, addr10) {
+            ui::hint(&hint);
         }
         return Err(code);
     }
@@ -1258,6 +1258,12 @@ pub fn run(cmd: Commands, ctx: &Ctx) -> CmdResult<()> {
                 ("found", found.len().to_string()),
                 ("addresses", addresses.join(" ")),
             ]);
+            // Datasheets list 8-bit addresses; name both forms so one is
+            // not typed where the other belongs. Shown, not logged: the
+            // result line above already has every address.
+            for address in &found {
+                println!("{}", util::address_forms(*address));
+            }
             if found.is_empty() {
                 // The result line says what happened; say what was scanned
                 // and what to try, so an empty bus does not look like a
