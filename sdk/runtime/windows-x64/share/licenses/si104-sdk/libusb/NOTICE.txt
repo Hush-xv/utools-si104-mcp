@@ -1,0 +1,22 @@
+# libusb dependency
+
+`libusb.h` and `COPYING` are unmodified from upstream tag **v1.0.29**:
+
+- https://github.com/libusb/libusb/tree/v1.0.29
+- https://raw.githubusercontent.com/libusb/libusb/v1.0.29/libusb/libusb.h
+- https://raw.githubusercontent.com/libusb/libusb/v1.0.29/COPYING
+
+Only the public header is compiled. The SDK loads the separately supplied libusb
+shared library at runtime, using long-established libusb 1.0 API functions. The
+runtime can be replaced via `SI104_LIBUSB` without rebuilding the SDK. Retain
+upstream license notices when redistributing the header or runtime. Binary
+packages record the actual runtime version and hash separately.
+
+The Windows runtime is derived from the official 1.0.29 binary distribution.
+Its PE debug records and build paths are removed during packaging. Executable
+code and exports are preserved. The corresponding upstream distribution and
+license are included; the runtime remains replaceable through SI104_LIBUSB.
+
+When the corresponding source archive is supplied, its ChangeLog includes a dated
+note correcting one retired historical issue-tracker link to the maintained
+upstream issue tracker. Program source files and license texts are unchanged.

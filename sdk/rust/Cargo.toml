@@ -1,0 +1,15 @@
+[package]
+name = "utools-si104"
+version = "1.0.5"
+edition = "2021"
+rust-version = "1.77"
+description = "Safe Rust bindings for the shared UTools-SI104 USB SDK"
+build = "build.rs"
+links = "si104_sdk"
+
+[lib]
+name = "si104"
+
+[[example]]
+name = "spi"
+path = "examples/spi.rs"

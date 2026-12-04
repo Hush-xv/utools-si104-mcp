@@ -1,0 +1,1 @@
+libusb 1.0.29 header and Windows runtime: LGPL-2.1-or-later. Linux uses system libusb. See cpp/third_party/libusb/COPYING. Windows corresponding source is included with its runtime.

@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=70.1", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "utools-si104"
+version = "1.0.5"
+description = "Ctypes bindings for the shared UTools-SI104 USB SDK"
+requires-python = ">=3.10"
+readme = {text = "UTools-SI104 USB SDK Python binding", content-type = "text/plain"}
+
+[tool.setuptools]
+packages = ["si104"]
+include-package-data = false
+
+[tool.setuptools.package-data]
+si104 = ["_native/*"]
