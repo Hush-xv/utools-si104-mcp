@@ -745,7 +745,13 @@ fn banner(ctx: &Ctx) {
         }
     }
     println!("Type `help quickstart` for examples, or `help` for grouped commands.");
-    println!("Tab completes; Up/Down recall history; Ctrl+R searches; `exit` quits.");
+    // Without a terminal on stdin there is no prompt to edit at: a pipe,
+    // or Git Bash's mintty, which gives a native program no console.
+    if std::io::stdin().is_terminal() {
+        println!("Tab completes; Up/Down recall history; Ctrl+R searches; `exit` quits.");
+    } else {
+        println!("stdin is not a terminal: no prompt, completion or history; lines run as typed, `exit` quits.");
+    }
 }
 
 /// The prompt shows what unqualified commands will act on. rustyline needs

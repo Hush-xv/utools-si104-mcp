@@ -557,6 +557,36 @@ mod tests {
     }
 
     #[test]
+    fn an_unlogged_run_adds_nothing_to_the_line() {
+        let _turn = turn();
+        let path = std::env::temp_dir().join(format!("si104-unlogged-{}.log", std::process::id()));
+        let _ = fs::remove_file(&path);
+        start(&path, &[]);
+        begin("watch read 0x20 4", None);
+        result("changes=1");
+        unlogged(|| {
+            result("data_hex=11223344 size=4");
+            error("no slave at 0x20");
+        });
+        result("samples=5");
+        assert_eq!(finish(), None, "a sample's error failed the line");
+        start(Path::new("/no-such-dir/si104.log"), &[]);
+
+        let text = fs::read_to_string(&path).unwrap();
+        let _ = fs::remove_file(&path);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        assert!(
+            lines[1].contains("changes=1  samples=5"),
+            "the samples' own lines are missing: {text}"
+        );
+        assert!(
+            !lines[1].contains("data_hex") && !lines[1].contains("error:"),
+            "a sample reached the line: {text}"
+        );
+    }
+
+    #[test]
     fn a_line_holds_outcome_duration_command_results_then_errors() {
         let line = record(
             "19:41:25.480",

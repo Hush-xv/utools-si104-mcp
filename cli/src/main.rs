@@ -47,6 +47,12 @@ pub(crate) static JOURNAL_TEST_LOCK: Mutex<()> = Mutex::new(());
 /// Per-address probe timeout for `scan` (ms).
 const PROBE_TIMEOUT_MS: u16 = 50;
 
+/// A single write of this many bytes or more took the adapter offline for
+/// minutes on hardware, with an SI104 register-mode slave answering: its
+/// register mirror is 256 bytes. Said at the write, not refused.
+const BIG_WRITE: usize = 320;
+const BIG_WRITE_HINT: &str = "a single write of 320 B or more to an SI104 register-mode slave took the adapter offline for minutes on hardware; its register mirror is 256 B";
+
 /// The only adapter model seen so far; any other prints as a number.
 const SI104_MODEL: u32 = 0x5349_0104;
 
@@ -347,8 +353,8 @@ pub enum Commands {
         /// Bus rate in Hz for mode 3; default 100000 unless si104.toml sets it
         #[arg(long)]
         bus_hz: Option<u32>,
-        /// Whole-transaction budget in ms, 0..65535 (0 = the firmware default, 1000); must cover the wire time
-        #[arg(long, default_value_t = 1000)]
+        /// Whole-transaction budget in ms, 0..60000 (0 = the firmware default, 1000); must cover the wire time
+        #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u16).range(0..=60_000))]
         timeout: u16,
         /// 10-bit addressing
         #[arg(long)]
@@ -411,8 +417,8 @@ pub enum Commands {
         /// Bus rate in Hz for mode 3; default 100000 unless si104.toml sets it
         #[arg(long)]
         bus_hz: Option<u32>,
-        /// Whole-transaction budget in ms, 0..65535 (0 = the firmware default, 1000); must cover the wire time
-        #[arg(long, default_value_t = 1000)]
+        /// Whole-transaction budget in ms, 0..60000 (0 = the firmware default, 1000); must cover the wire time
+        #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u16).range(0..=60_000))]
         timeout: u16,
     },
 
@@ -446,8 +452,8 @@ pub enum Commands {
         /// Bus rate in Hz for mode 3; default 100000 unless si104.toml sets it
         #[arg(long)]
         bus_hz: Option<u32>,
-        /// Whole-transaction budget in ms, 0..65535 (0 = the firmware default, 1000); must cover the wire time
-        #[arg(long, default_value_t = 1000)]
+        /// Whole-transaction budget in ms, 0..60000 (0 = the firmware default, 1000); must cover the wire time
+        #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u16).range(0..=60_000))]
         timeout: u16,
     },
 
@@ -492,8 +498,8 @@ pub enum Commands {
         /// Bus rate in Hz for mode 3; the channel's current one when left out
         #[arg(long)]
         bus_hz: Option<u32>,
-        /// Whole-transaction budget in ms, 0..65535 (0 = the firmware default, 1000); the channel's current one when left out
-        #[arg(long)]
+        /// Whole-transaction budget in ms, 0..60000 (0 = the firmware default, 1000); the channel's current one when left out
+        #[arg(long, value_parser = clap::value_parser!(u16).range(0..=60_000))]
         timeout: Option<u16>,
     },
 
@@ -701,6 +707,24 @@ fn rate_args(
         return util::parse_rate(&rate).map_err(bad_arg);
     }
     Ok((mode.unwrap_or(ctx.mode), bus_hz.unwrap_or(ctx.bus_hz)))
+}
+
+/// The USB request deadline for a command whose `--timeout` is `ms`: the
+/// SDK bounds each request by it, and the firmware's wait must end first.
+/// With the 3000 ms default a stuck bus reported a USB timeout and
+/// `completion_unknown` after 3 s, whatever `--timeout` said.
+fn usb_timeout_ms(ms: u32) -> u32 {
+    (ms + 1500).max(3000)
+}
+
+/// Say what a write of `BIG_WRITE` bytes or more did on hardware. A hint:
+/// other devices take such a write, and which ones is not known.
+fn big_write_hint(tx: &[u8]) {
+    if tx.len() >= BIG_WRITE {
+        #[cfg(debug_assertions)]
+        eprintln!("[debug] big_write_hint: {} B, said", tx.len());
+        ui::hint(BIG_WRITE_HINT);
+    }
 }
 
 /// Open the adapter. A failure is reported the way espflash reports a
@@ -1229,7 +1253,12 @@ pub fn run(cmd: Commands, ctx: &Ctx) -> CmdResult<()> {
                     "rx must be 0..{rx_cap} (506 with --vcc-mon), got {rx}"
                 )));
             }
+            big_write_hint(&tx);
             let d = open_device(ctx)?;
+            dev(
+                d.set_usb_timeout(usb_timeout_ms(u32::from(timeout))),
+                "USB timeout",
+            )?;
             ensure_master(&d, channel, "i2c")?;
             dev(
                 d.i2c_configure(channel, &master_cfg(addr, bus_hz, mode, timeout, addr10)),
@@ -1365,6 +1394,10 @@ pub fn run(cmd: Commands, ctx: &Ctx) -> CmdResult<()> {
                 return Err(bad_arg(format!("size must be 1..512, got {size}")));
             }
             let d = open_device(ctx)?;
+            dev(
+                d.set_usb_timeout(usb_timeout_ms(u32::from(timeout))),
+                "USB timeout",
+            )?;
             ensure_master(&d, channel, "read")?;
             dev(
                 d.i2c_configure(channel, &master_cfg(addr, bus_hz, mode, timeout, addr10)),
@@ -1407,7 +1440,12 @@ pub fn run(cmd: Commands, ctx: &Ctx) -> CmdResult<()> {
             }
             let mut tx = ptr;
             tx.extend_from_slice(&payload);
+            big_write_hint(&tx);
             let d = open_device(ctx)?;
+            dev(
+                d.set_usb_timeout(usb_timeout_ms(u32::from(timeout))),
+                "USB timeout",
+            )?;
             ensure_master(&d, channel, "write")?;
             dev(
                 d.i2c_configure(channel, &master_cfg(addr, bus_hz, mode, timeout, addr10)),
@@ -1658,6 +1696,7 @@ pub fn run(cmd: Commands, ctx: &Ctx) -> CmdResult<()> {
             }
             check_spi_args(hz, timeout, cpol, cpha)?;
             let d = open_device(ctx)?;
+            dev(d.set_usb_timeout(usb_timeout_ms(timeout)), "USB timeout")?;
             dev(
                 d.spi_configure(&spi_cfg(hz, bits, cpol, cpha, lsb, cs_high, timeout)),
                 "spi configure",
@@ -1703,6 +1742,7 @@ pub fn run(cmd: Commands, ctx: &Ctx) -> CmdResult<()> {
                 .map(|c| c.iter().fold(0u32, |w, b| (w << 8) | *b as u32))
                 .collect();
             let d = open_device(ctx)?;
+            dev(d.set_usb_timeout(usb_timeout_ms(timeout)), "USB timeout")?;
             dev(
                 d.spi_configure(&spi_cfg(hz, bits, cpol, cpha, lsb, cs_high, timeout)),
                 "spi configure",
@@ -1952,6 +1992,10 @@ fn clap_failure(error: clap::Error, command: Option<&str>, shell: bool) -> i32 {
 }
 
 fn main() {
+    // Colors and the line `watch` redraws need VT processing. On a classic
+    // Windows console nobody turns it on between two prompts.
+    #[cfg(windows)]
+    let _ = colored::control::set_virtual_terminal(true);
     let cli = Cli::try_parse().unwrap_or_else(|e| {
         // clap's own exit path, with one more line where its tip misleads.
         let _ = e.print();
@@ -2016,7 +2060,7 @@ fn main() {
                 journal::exit(code);
             }
             journal::finish();
-            interrupt::acknowledge();
+            // No `^C` of its own: the terminal echoed the Ctrl+C.
             code
         }
         None => match cli.script {
@@ -2031,8 +2075,8 @@ fn main() {
 #[cfg(test)]
 mod cli_tests {
     use super::{
-        argument_hint, check_i2c_args, command_line, config_rows, log_scope, master_cfg, run, Cli,
-        Commands, Ctx,
+        argument_hint, check_i2c_args, command_line, config_rows, log_scope, master_cfg, run,
+        usb_timeout_ms, Cli, Commands, Ctx,
     };
     use clap::{CommandFactory, Parser};
     use std::path::Path;
@@ -2066,6 +2110,72 @@ mod cli_tests {
     fn rejects_unknown_action_values_during_argument_parsing() {
         assert!(Cli::try_parse_from(["si104", "slave", "--action", "invalid"]).is_err());
         assert!(Cli::try_parse_from(["si104", "recover", "--action", "invalid"]).is_err());
+    }
+
+    #[test]
+    fn an_i2c_timeout_stops_at_what_the_sdk_takes() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(std::iter::once("si104").chain(args.iter().copied())).is_ok()
+        };
+        assert!(parse(&[
+            "read",
+            "--address",
+            "0x45",
+            "--reg",
+            "0x20",
+            "--timeout",
+            "60000"
+        ]));
+        for command in [
+            vec![
+                "read",
+                "--address",
+                "0x45",
+                "--reg",
+                "0x20",
+                "--timeout",
+                "60001",
+            ],
+            vec![
+                "i2c",
+                "--address",
+                "0x45",
+                "--rx",
+                "1",
+                "--timeout",
+                "65535",
+            ],
+            vec![
+                "write",
+                "--address",
+                "0x45",
+                "--reg",
+                "0x20",
+                "--data",
+                "aa",
+                "--timeout",
+                "60001",
+            ],
+            vec![
+                "slave",
+                "--action",
+                "configure",
+                "--addr",
+                "0x42",
+                "--timeout",
+                "60001",
+            ],
+        ] {
+            assert!(!parse(&command), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn the_usb_deadline_leaves_a_timeout_room_to_expire_first() {
+        assert_eq!(usb_timeout_ms(0), 3000, "0 is the firmware's default");
+        assert_eq!(usb_timeout_ms(1000), 3000);
+        assert_eq!(usb_timeout_ms(2000), 3500);
+        assert_eq!(usb_timeout_ms(60_000), 61_500);
     }
 
     #[test]
