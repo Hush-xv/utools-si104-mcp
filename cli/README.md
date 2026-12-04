@@ -93,7 +93,7 @@ SI104 iic 2 M @0x45 400 kHz>
 - **输入不是终端时没有提示符**：例如 `echo scan | si104`，或在 Git Bash 的 mintty 窗口里直接运行 `si104.exe`（原生程序在那里拿不到控制台，stdin 是管道）。这时没有提示符、不回显、没有补全和历史，启动摘要的最后一行会说明这一点，每条出错的命令后面带 `(exit code N)`。要交互使用，请在 cmd、PowerShell 或 Windows Terminal 里运行。
 - **shell 专有的词**（`help` 里把 `channel`、`rate`、`addr` 列在 I2C 一组，其余列在 Shell 一组）：
   - `channel [0-3]`：`channel 2` 切换到指定通道；单独 `channel` 显示当前通道。之后不带 `--channel` 的命令都作用于它。
-  - `rate [RATE]`：单独 `rate` 显示速率；`rate 100000` 或 `rate 400k` 设置速率。`100k`、`400k`、`1m` 对应固件预设，纯数字按 Hz 算，其它 10 kHz～1 MHz 的值走自定义模式。命令里显式指定的 `--rate` / `--mode` / `--bus-hz` 仍优先。
+  - `rate [RATE]`：单独 `rate` 显示速率；`rate 100000` 或 `rate 400k` 设置速率。`100k`、`400k`、`1m` 对应固件预设，纯数字按 Hz 算，其它 10 kHz～1 MHz 的值走自定义模式。命令里显式指定的 `--rate` 仍优先。
   - `addr [ADDRESS]`：单独 `addr` 显示地址；`addr 0x45` 设置目标器件地址。这是器件地址，不是寄存器地址，寄存器地址跟在 `read` / `write` 后面。设置之后，不带 `--address` 的 `i2c`、`read`、`write` 都作用于它。
   - `adapter`：列出当前适配器和可用设备；`adapter 1` 按列表编号选择，`adapter <完整序列号>` 精确选择，`adapter <末四位>` 按屏幕上显示的 `...21F0` 这样的尾巴选择（只有一台匹配时才生效），`adapter auto` 恢复自动选择。选中后会话保存该设备序列号，USB 枚举顺序变化不会改变目标。
   - `profile [NAME|none]`：显示或切换会话 profile，名字来自 `si104.toml` 的 `[profiles.<name>]`。不带参数时列出全部 profile 和各自解析出的通道、速率、适配器；`profile none` 回到 profile 之外的默认配置。手动选过的适配器优先：启动时带了 `--serial` / `SI104_SERIAL`，或在 shell 里用 `adapter` 选过（含 `adapter auto`），之后切换 profile 只改通道和速率，并提示适配器被保留。
@@ -201,11 +201,11 @@ si104 comp bash > si104.bash
 | `list` | 列出 USB 上的适配器 | |
 | `info` | 默认输出识别结果和一行总览（各通道主从、上拉供电）；`--verbose` 输出完整诊断 | `--channel`、`--verbose` |
 | `vcc` | 读共享 VCC 供电状态；用 `--on` 或 `--off` 设置并回读，`--persist` 必须与其中一个同用 | `--channel`、`--on`、`--off`、`--persist` |
-| `i2c` | I2C 主机事务：写，再 repeated START 读 | `--channel`、`--address`、`--tx`、`--rx`、`--rate`、`--mode`、`--bus-hz`、`--timeout`、`--addr10`、`--vcc-mon` |
-| `scan` | 探测 7-bit 地址，列出应答的 | `--channel`、`--first`、`--last`、`--rate`、`--mode`、`--bus-hz` |
-| `read` | 寄存器读：指针相位 + 读 | `--channel`、`--address`、`--addr10`、`--reg`、`--size`、`--reg16`、`--rate`、`--mode`、`--bus-hz`、`--timeout` |
-| `write` | 寄存器写：指针相位 + 数据 | `--channel`、`--address`、`--addr10`、`--reg`、`--data`、`--reg16`、`--rate`、`--mode`、`--bus-hz`、`--timeout` |
-| `slave` | 从机通道：配置后读写缓冲 | `--channel`、`--action read\|write\|push\|pop\|configure`、`--addr`、`--slave-mode raw\|mailbox\|register`（也接受 0/1/2）、`--size`、`--data`、`--reg16`、`--data16`、`--big-endian`、`--rate`、`--mode`、`--bus-hz`、`--timeout` |
+| `i2c` | I2C 主机事务：写，再 repeated START 读 | `--channel`、`--address`、`--tx`、`--rx`、`--rate`、`--timeout`、`--addr10`、`--vcc-mon` |
+| `scan` | 探测 7-bit 地址，列出应答的 | `--channel`、`--first`、`--last`、`--rate` |
+| `read` | 寄存器读：指针相位 + 读 | `--channel`、`--address`、`--addr10`、`--reg`、`--size`、`--reg16`、`--rate`、`--timeout` |
+| `write` | 寄存器写：指针相位 + 数据 | `--channel`、`--address`、`--addr10`、`--reg`、`--data`、`--reg16`、`--rate`、`--timeout` |
+| `slave` | 从机通道：配置后读写缓冲 | `--channel`、`--action read\|write\|push\|pop\|configure`、`--addr`、`--slave-mode raw\|mailbox\|register`（也接受 0/1/2）、`--size`、`--data`、`--reg16`、`--data16`、`--big-endian`、`--rate`、`--timeout` |
 | `recover` | 中止或复位通道（复位清配置） | `--channel`、`--action abort\|reset` |
 | `spi` | SPI 全双工传输 | `--tx`、`--rx`、`--hz`、`--bits`、`--cpol`、`--cpha`、`--lsb`、`--cs-high`、`--timeout` |
 | `spitx` | 只发送数据字，不回读；超过 504 字节时分块上传 | `--tx`、`--bits 8/16/32`、`--hz`、`--cpol`、`--cpha`、`--lsb`、`--cs-high`、`--timeout` |
@@ -216,7 +216,8 @@ si104 comp bash > si104.bash
 
 所有命令都接受 `--serial` 指定适配器，也读环境变量 `SI104_SERIAL` 和配置文件，都没有时用找到的第一台。优先级：`--serial` > `SI104_SERIAL` > 配置文件。操作日志的三个开关 `--log`、`--log-file <FILE>`、`--no-log` 也是全局的，见「操作日志」；`--json` 同样是全局的，见「JSON 输出」。
 
-- **速率**：`--rate 400k`、`--rate 1M`、`--rate 250k` 直接写速率，100k / 400k / 1M 用固件预设，其它 10 kHz–1 MHz 的整数速率走自定义模式。也可以用 `--mode`（0 = 100k、1 = 400k、2 = 1M、3 = 自定义）加 `--bus-hz`，两者不能和 `--rate` 同时给。都省略时用会话速率和配置文件里的值，命令行下没有配置文件时是 100 kHz。SPI 的 `--hz` 同样接受 `k` / `m` 后缀，例如 `--hz 50k`、`--hz 10M`。
+- **速率**：写 `--rate`，例如 `--rate 400k`、`--rate 1M`、`--rate 250k`。100k / 400k / 1M 用固件预设，其它 10 kHz–1 MHz 的整数速率走自定义模式。都省略时用会话速率和配置文件里的值，命令行下没有配置文件时是 100 kHz。SPI 的 `--hz` 同样接受 `k` / `m` 后缀，例如 `--hz 50k`、`--hz 10M`。
+- **`--mode` 和 `--bus-hz`**：为兼容 SDK 和 MCP server 的写法保留，和 `--rate` 是同一件事：`--mode 1` 即 `--rate 400k`，`--mode 3 --bus-hz 250000` 即 `--rate 250k`。不能和 `--rate` 同时给。新写的命令用 `--rate`。
 - **通道**：`--channel` 省略时用会话通道，命令行下来自配置文件，默认 0。
 - **地址**：`--address` 省略时用交互 shell 的 `addr`；单发命令必须自己给出。它取 7-bit 器件地址。0x80 以上按 10 位地址处理，`i2c`、`read`、`write` 要带 `--addr10`，不带时会提示；值落在 0x10..0xEF 时提示里还会给出对应的 7-bit 地址，因为数据手册常写 8-bit 形式。
 - **`raw` 的 `--interface`**：只能是 0–5（0–3 是 I2C 通道，4 是 SPI，5 是维护），超出按参数错误处理，退出码 2。
@@ -304,7 +305,6 @@ bus_hz = 250000
 - **退出码**：0 成功，1 设备错误，2 参数错误。回复长度不足以解码时也算设备错误。
 - **USB 接口号即功能面**：0-3 是 I2C 通道，4 是 SPI，5 是维护。VCC 和通道状态命令走 I2C 接口。
 - **主机命令不碰从机通道**：`i2c`、`scan`、`read`、`write` 遇到已配成从机的通道会直接拒绝，并提示怎么释放。原因是真机上固件虽然会拒绝那次配置（`status=5`），却把从机留在坏状态：它不再正常应答，后面的扫描在它的地址上超时，总线随之卡住。要先 `recover --channel N --action reset` 或重新配置从机才能恢复。
-- **`--mode`**：0 = 100k，1 = 400k，2 = 1M，3 = 自定义（此时 `--bus-hz` 才生效）。
 - **`--timeout`**：整笔事务的时间预算，必须覆盖线上传输时间。例如 100k 下传 512 字节约需 47 ms。I2C 命令（含 `slave`）的范围是 0..60000 ms，0 表示固件默认的 1000；越界按参数错误处理，退出码 2，SDK 自己也只接受到 60000。`i2c`、`read`、`write`、`spi`、`spitx` 等适配器回复的 USB 期限跟着它走（再加 1.5 s，默认仍是 3 s），为的是卡死的总线上先到期的是你设的超时，而不是第 3 秒的 USB 超时。
 - **扫描**：只有 `code=-10` 且 `firmware_status` 为 7（官方名 `IO_ERROR`，扫描时就是没有器件应答）才算该地址无器件。超时也可能意味着总线卡死，所以会中止扫描并报告中止位置和此前找到的地址。这条固件的普通 NACK 都带 `completion_unknown=true`，所以它不作为中止条件。
 - **错误计数**：`info --verbose` 里通道状态的 `Transactions` 行写成 `N (M errors)`，`M` 把 NACK 也算进去，每扫一个没人应答的地址加一，所以它后面会跟一句说明。实测总线上只有一个器件时，扫一遍全范围增加 111。
