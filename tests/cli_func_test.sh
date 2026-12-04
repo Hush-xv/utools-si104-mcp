@@ -198,6 +198,9 @@ check "push is not a register-mode op, by name" 2 'push/pop need mailbox mode' s
 check "--reg on slave gets the right hint" 2 'unexpected argument .--reg.;;slave command takes no register' slave --action configure --reg 0x10
 check "spi word alignment"               2 'multiples of 2'                   spi --bits 16 --tx aa --rx 2
 check "spi read over the cap"            2 'rx must be 0..512'                spi --rx 513
+# The SDK takes an I2C timeout of 60000 ms at most.
+check "i2c timeout over the SDK's limit"  2 '60001 is not in 0..=60000'       i2c --address 0x42 --rx 1 --timeout 60001
+check "slave timeout over the SDK's limit" 2 '60001 is not in 0..=60000'      slave --action configure --addr 0x42 --timeout 60001
 
 echo "== I2C raw slave on ch2, master on ch0"
 ch2_dirty=1
@@ -228,6 +231,13 @@ check "slave reads it back"              0 'data_hex=11223344  size=4'        sl
 check "an empty slave read explains the two buffers" 0 'data_hex=  size=0;;nothing pending' \
     slave --channel 2 --action read --size 4
 check "nobody at 0x71: NACK report"      1 'code=-10 \(device rejected the request\);;firmware_status=7 \(IO_ERROR\)' i2c --address 0x71 --rx 1
+# Nobody at 0x71 answers the address, so none of these 320 bytes reaches
+# the wire: the write is here for what it says on the way.
+big=$(printf 'a5%.0s' $(seq 1 320))
+check "a 320-byte register write says what was seen on hardware" 1 'hint: a single write of 320 B or more' \
+    write --address 0x71 --reg 0x20 --data "$big"
+check "a 320-byte i2c --tx says it too" 1 'hint: a single write of 320 B or more' i2c --address 0x71 --tx "$big"
+check "a --timeout above 3 s still completes" 0 'rx_hex=cafebabe  rx_bytes=4' i2c --address 0x42 --rx 4 --timeout 10000
 check "custom rate out of range"         2 'bus_hz must be 10000..1000000'    scan --mode 3 --bus-hz 5000
 check "scan refuses the slave channel"   1 'configured as an I2C slave'       scan --channel 2
 check "i2c refuses the slave channel"    1 'configured as an I2C slave'       i2c --channel 2 --address 0x42 --rx 1
@@ -240,6 +250,8 @@ echo "== register-mode slave"
 check "configure register slave 0x45"    0 'Logic mode +register;;Register width +8 bits' slave --channel 2 --action configure --addr 0x45 --slave-mode 2
 check "--slave-mode takes the name"      0 'Logic mode +register;;Register width +8 bits' slave --channel 2 --action configure --addr 0x45 --slave-mode register
 check "register write"                   0 'written_bytes=4'                 write --address 0x45 --reg 0x20 --data 11223344
+check_not "a small write gets no such hint" 0 'written_bytes=4' 'register mirror' \
+    write --address 0x45 --reg 0x20 --data 11223344
 check "register read"                    0 'data_hex=11223344  size=4'        read --address 0x45 --reg 0x20 --size 4
 # The `i2c --help` example: one pointer byte, then a read, like `read` does.
 check "the i2c help example points, then reads" 0 'rx_hex=11223344  rx_bytes=4' i2c --address 0x45 --tx 20 --rx 4
@@ -285,6 +297,8 @@ check "slave pops them"                  0 'data_hex=5566  size=2'           sla
 
 echo "== interactive shell: addr, read, write"
 check "register slave again for the shell" 0 'Logic mode +register'          slave --channel 2 --action configure --addr 0x45 --slave-mode 2
+shell_check "a shell fed from a pipe says it has no prompt" \
+    'stdin is not a terminal: no prompt, completion or history'
 shell_check "read without an address says what it takes and how to set the device" \
     'read takes a register of the session device; no addr is set yet, set the device with .addr 0x50..*\(exit code 2\)' "read 0x50 4"
 shell_check "an unknown command points at help" \
@@ -400,6 +414,12 @@ echo "== scripts (--script, source, sleep)"
 # has them. The slave's mode is spelled out: a channel that is a slave
 # already keeps the mode it has.
 scd=$(mktemp -d)
+# Git Bash's `mktemp` names an MSYS folder (`/tmp/...`). MSYS translates
+# such a path only where it is an argument: typed into a file or a pipe it
+# reaches the CLI as is, and a native program cannot open it.
+case "$(uname -s)" in
+    MSYS* | MINGW*) scd=$(cygpath -m "$scd") ;;
+esac
 printf '# the far end of the loopback\r\nchannel 2\r\nslave configure 0x50 --slave-mode raw\r\nslave write cafebabe\r\nchannel 0\r\naddr 0x50\r\nsleep 50ms\r\nscan\r\nread 0x20 4\r\n' > "$scd/init.si104"
 printf 'channel 2\nslave write deadbeef --slave-mode raw\naddr 0x99\nchannel 3\n' > "$scd/half.si104"
 printf 'source %s/init.si104\n' "$scd" > "$scd/outer.si104"
@@ -458,7 +478,9 @@ check "watch --json: one object per change, then a summary" 0 \
 check "watch: a write is refused" 2 'read-only commands only.*not that command' \
     watch write --address 0x45 --reg 0x20 --data aa --count 1
 check "watch: vcc --on is refused" 2 'not vcc with --on or --off' watch vcc --on --count 1
-check "watch: a transfer that only writes is refused" 2 'not i2c without --rx' watch i2c --address 0x45 --tx aa --count 1
+check "watch: a transfer that writes is refused" 2 'not i2c with --tx' watch i2c --address 0x45 --tx aa --count 1
+check "watch: a register pointer is a write too" 2 'not i2c with --tx' watch i2c --address 0x45 --tx 20 --rx 2 --count 1
+check "watch: spi with --tx is refused"         2 'not spi with --tx' watch spi --tx a5 --rx 2 --count 1
 check_not "watch: a usage error is not retried" 2 'size must be 1..512, got 0' 'every .*Ctrl+C' \
     watch read --address 0x45 --reg 0x20 --size 0 --count 3
 check "watch: the interval needs a unit" 2 'invalid argument: --interval 5: a duration needs a unit' \

@@ -3,6 +3,7 @@
 //! instead of the process ending. At the prompt rustyline reads Ctrl+C as
 //! a key of its own; no signal is made there.
 
+use std::io::IsTerminal;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -24,13 +25,24 @@ pub fn received() -> bool {
     RECEIVED.load(Ordering::Relaxed)
 }
 
+/// Set the flag the way the Ctrl+C handler does, for a test.
+#[cfg(test)]
+pub(crate) fn raise() {
+    RECEIVED.store(true, Ordering::Relaxed);
+}
+
 /// Answer the Ctrl+C that stopped a line, as the prompt answers a
-/// cancelled one.
+/// cancelled one. A terminal has echoed `^C` itself and needs only the
+/// line break; a pipe or a file gets the marker.
 pub fn acknowledge() {
     if RECEIVED.swap(false, Ordering::Relaxed) {
         #[cfg(debug_assertions)]
         eprintln!("[debug] interrupt::acknowledge: Ctrl+C stopped the last line");
-        eprintln!("^C");
+        if std::io::stderr().is_terminal() {
+            eprintln!();
+        } else {
+            eprintln!("^C");
+        }
     }
 }
 
@@ -55,7 +67,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_pause_lasts_its_duration_and_nothing_is_pending() {
+    fn a_pause_lasts_its_duration_and_a_ctrl_c_ends_it() {
+        // The flag is one for the process: the script tests take the same
+        // turn, so none of them sees this test's Ctrl+C.
+        let _turn = crate::JOURNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         assert!(!received(), "a test left Ctrl+C pending");
         let started = Instant::now();
         assert!(!pause(Duration::from_millis(45)));
@@ -63,5 +80,12 @@ mod tests {
         // Acknowledging nothing prints nothing and changes nothing.
         acknowledge();
         assert!(!received());
+
+        raise();
+        let started = Instant::now();
+        assert!(pause(Duration::from_secs(30)), "the pause ran on");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        acknowledge();
+        assert!(!received(), "Ctrl+C stayed pending for the next line");
     }
 }

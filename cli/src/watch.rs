@@ -88,9 +88,11 @@ fn options<'a>(tail: &'a [&'a str]) -> Result<AfterCommand<'a>, String> {
 fn refused(cmd: &Commands) -> Option<&'static str> {
     match cmd {
         Commands::ReadRegs { .. } | Commands::Scan { .. } | Commands::SpiStatus => None,
-        // A transfer that reads nothing only writes.
-        Commands::I2c { rx, .. } if *rx > 0 => None,
-        Commands::Spi { rx, .. } if *rx > 0 => None,
+        // A transfer reads only with nothing to write: `--tx` goes to the
+        // wire on every sample. `read` watches a register through its
+        // pointer.
+        Commands::I2c { tx, rx, .. } if *rx > 0 && tx.is_none() => None,
+        Commands::Spi { tx, rx, .. } if *rx > 0 && tx.is_none() => None,
         Commands::Vcc {
             on: false,
             off: false,
@@ -102,6 +104,8 @@ fn refused(cmd: &Commands) -> Option<&'static str> {
             action: SlaveAction::Read | SlaveAction::Pop,
             ..
         } => None,
+        Commands::I2c { tx: Some(_), .. } => Some("i2c with --tx"),
+        Commands::Spi { tx: Some(_), .. } => Some("spi with --tx"),
         Commands::I2c { .. } => Some("i2c without --rx"),
         Commands::Spi { .. } => Some("spi without --rx"),
         Commands::Vcc { .. } => Some("vcc with --on or --off"),
@@ -267,7 +271,7 @@ pub fn run(
     };
     if let Some(asked_for) = refused(&cmd) {
         return Err(bad_arg(format!(
-            "watch repeats read-only commands only (read, scan, vcc, spist, i2c with --rx, spi with --rx, slave read or pop), not {asked_for}"
+            "watch repeats read-only commands only (read, scan, vcc, spist, i2c or spi with --rx and no --tx, slave read or pop), not {asked_for}"
         )));
     }
     // A `--serial` on the line wins over the session's.
@@ -481,11 +485,15 @@ mod tests {
         may(&["slave", "read", "4"]);
         may(&["slave", "pop", "2"]);
         may_not(&["write", "--reg", "0x20", "--data", "aa"], "that command");
+        // A pointer of one byte is still a write, each sample.
         may_not(
-            &["i2c", "--address", "0x45", "--tx", "aa"],
-            "i2c without --rx",
+            &["i2c", "--address", "0x45", "--tx", "20", "--rx", "2"],
+            "i2c with --tx",
         );
-        may_not(&["spi", "--tx", "aa"], "spi without --rx");
+        may_not(&["i2c", "--address", "0x45", "--tx", "aa"], "i2c with --tx");
+        may_not(&["spi", "--tx", "aa", "--rx", "2"], "spi with --tx");
+        may_not(&["i2c", "--address", "0x45"], "i2c without --rx");
+        may_not(&["spi"], "spi without --rx");
         may_not(&["vcc", "--on"], "vcc with --on or --off");
         may_not(&["vcc", "--off"], "vcc with --on or --off");
         may_not(&["slave", "write", "aa"], "slave write, push or configure");

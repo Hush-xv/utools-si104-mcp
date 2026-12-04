@@ -25,27 +25,33 @@ thread_local! {
 
 /// Run the lines of `path` in the session. The exit code is the first
 /// failing line's, `interrupt::EXIT_CODE` when Ctrl+C stopped it, 2 when
-/// the file could not be read; 0 when every line ran, or one of them said
-/// `exit`, which ends the file and not the shell.
+/// the file could not be read or a script tried to run it; 0 when every
+/// line ran, or one of them said `exit`, which ends the file and not the
+/// shell.
 pub fn run(path: &str, ctx: &mut Ctx, config: &Config) -> i32 {
-    let text = match std::fs::read(path) {
-        // The commands are ASCII; a comment may be in any encoding.
-        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-        Err(error) => {
-            ui::error(&format!(
-                "cannot read {path}: {}",
-                crate::util::io_reason(&error)
-            ));
-            return 2;
-        }
-    };
+    // Asked before the file is read, so a nested `source` is refused the
+    // same whether or not its file exists.
     if RUNNING.with(|running| running.replace(true)) {
+        #[cfg(debug_assertions)]
+        eprintln!("[debug] script::run: refused, a script is running: {path}");
         ui::error(
             "a script cannot run another script: merge the two files, or run them one after the other",
         );
         return 2;
     }
-    let code = run_lines(&lines(&text), path, ctx, config);
+    let text = std::fs::read(path)
+        // The commands are ASCII; a comment may be in any encoding.
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+    let code = match text {
+        Ok(text) => run_lines(&lines(&text), path, ctx, config),
+        Err(error) => {
+            ui::error(&format!(
+                "cannot read {path}: {}",
+                crate::util::io_reason(&error)
+            ));
+            2
+        }
+    };
     RUNNING.with(|running| running.set(false));
     code
 }
@@ -171,6 +177,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(ctx.channel, 2, "`exit` ended the file before the next line");
         assert_eq!(run("no-such-file.si104", &mut ctx, &config()), 2);
+    }
+
+    #[test]
+    fn ctrl_c_stops_the_file_after_the_line_that_ran() {
+        let _turn = turn();
+        let (dir, path) = file("stop.si104", "channel 2\nchannel 3\n");
+        let mut ctx = Ctx::default();
+        interrupt::raise();
+        let code = run(&path, &mut ctx, &config());
+        interrupt::acknowledge();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(code, interrupt::EXIT_CODE);
+        assert_eq!(ctx.channel, 2, "a line ran after the Ctrl+C");
     }
 
     #[test]

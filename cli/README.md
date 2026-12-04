@@ -90,6 +90,7 @@ SI104 iic 2 M @0x45 400 kHz>
 - **语法高亮**：完整的命令名加粗绿色，存在的选项青色，拼错的命令或选项红色。还在输入中的前缀不染色。
 - **提示符**：`SI104 iic <通道>` 开头。后面依次是：主从标志 `M` / `S`（进入 shell，以及切换适配器或通道、执行 `slave` / `recover` 命令后查询角色；查不到就不显示）；会话适配器序列号末四位 `(21F0)`（来自 `--serial`、`SI104_SERIAL` 或配置文件）；目标地址 `@0x45`；速率不是 100 kHz 时显示当前速率。
 - **启动摘要**：显示配置文件、profile、连接目标、I2C 默认值和操作日志的路径；`Channels` 一行是四个通道各自是主机还是从机（`2 slave 0x42`），`VCC` 一行是上拉供电开没开、多少毫伏；适配器列表只显示序列号末四位。用 `list` 查看完整序列号。
+- **输入不是终端时没有提示符**：例如 `echo scan | si104`，或在 Git Bash 的 mintty 窗口里直接运行 `si104.exe`（原生程序在那里拿不到控制台，stdin 是管道）。这时没有提示符、不回显、没有补全和历史，启动摘要的最后一行会说明这一点，每条出错的命令后面带 `(exit code N)`。要交互使用，请在 cmd、PowerShell 或 Windows Terminal 里运行。
 - **shell 专有的词**（`help` 里把 `channel`、`rate`、`addr` 列在 I2C 一组，其余列在 Shell 一组）：
   - `channel [0-3]`：`channel 2` 切换到指定通道；单独 `channel` 显示当前通道。之后不带 `--channel` 的命令都作用于它。
   - `rate [RATE]`：单独 `rate` 显示速率；`rate 100000` 或 `rate 400k` 设置速率。`100k`、`400k`、`1m` 对应固件预设，纯数字按 Hz 算，其它 10 kHz～1 MHz 的值走自定义模式。命令里显式指定的 `--rate` / `--mode` / `--bus-hz` 仍优先。
@@ -158,7 +159,7 @@ samples=30  changes=2  errors=0  duration=3.1s
 
 在终端里，最新的一次采样另占一行原地刷新，后面带 `samples=`、`changes=`、`errors=` 计数，寄存器不变时也看得出它在跑。这一行最长 79 列，放不下时用 `...` 截断，完整数据在上面的变化记录里。输出重定向或设置了 `NO_COLOR` 时没有这一行。
 
-- **能盯的命令**：`read`、`scan`、`vcc`（只读）、`spist`、带 `--rx` 的 `i2c` 和 `spi`、`slave` 的 `read` 和 `pop`。写类的（`write`、`raw`、`vcc --on`、`slave write`）会被拒绝，重复写会反复冲击器件。
+- **能盯的命令**：`read`、`scan`、`vcc`（只读）、`spist`、带 `--rx` 且不带 `--tx` 的 `i2c` 和 `spi`、`slave` 的 `read` 和 `pop`。写类的会被拒绝，重复写会反复冲击器件：`write`、`raw`、`vcc --on`、`slave write`，以及带 `--tx` 的 `i2c` / `spi`，哪怕 `--tx` 只是一个寄存器指针字节。要盯一个寄存器用 `watch read`。
 - **`--interval DURATION`** 是两次采样之间的间隔，默认 500ms；**`--count N`** 是采样 N 次后退出。两个写在命令前后都可以，`watch --interval 1s scan` 和 `watch scan --interval 1s` 等价。
 - **什么算变化**：和上一次采样逐字段比较，`*_hex` 字段按字节标出来。`measured` 和 `adc`（电压的 ADC 读数会抖）、`transactions` 和 `events`（每次传输都在涨的计数）不算，所以 `watch vcc` 只在 Output、Persisted 这类状态变了时才打印。
 - **出错不中止**：采样出错时打印一次（红色）并继续，连续相同的错误不重复打印，只在原地刷新的那行里累加 `errors=`。有过出错的 `watch` 退出码是 1。参数错误（退出码 2）重试也不会变，所以立即退出。
@@ -304,7 +305,7 @@ bus_hz = 250000
 - **USB 接口号即功能面**：0-3 是 I2C 通道，4 是 SPI，5 是维护。VCC 和通道状态命令走 I2C 接口。
 - **主机命令不碰从机通道**：`i2c`、`scan`、`read`、`write` 遇到已配成从机的通道会直接拒绝，并提示怎么释放。原因是真机上固件虽然会拒绝那次配置（`status=5`），却把从机留在坏状态：它不再正常应答，后面的扫描在它的地址上超时，总线随之卡住。要先 `recover --channel N --action reset` 或重新配置从机才能恢复。
 - **`--mode`**：0 = 100k，1 = 400k，2 = 1M，3 = 自定义（此时 `--bus-hz` 才生效）。
-- **`--timeout`**：整笔事务的时间预算，必须覆盖线上传输时间。例如 100k 下传 512 字节约需 47 ms。
+- **`--timeout`**：整笔事务的时间预算，必须覆盖线上传输时间。例如 100k 下传 512 字节约需 47 ms。I2C 命令（含 `slave`）的范围是 0..60000 ms，0 表示固件默认的 1000；越界按参数错误处理，退出码 2，SDK 自己也只接受到 60000。`i2c`、`read`、`write`、`spi`、`spitx` 等适配器回复的 USB 期限跟着它走（再加 1.5 s，默认仍是 3 s），为的是卡死的总线上先到期的是你设的超时，而不是第 3 秒的 USB 超时。
 - **扫描**：只有 `code=-10` 且 `firmware_status` 为 7（官方名 `IO_ERROR`，扫描时就是没有器件应答）才算该地址无器件。超时也可能意味着总线卡死，所以会中止扫描并报告中止位置和此前找到的地址。这条固件的普通 NACK 都带 `completion_unknown=true`，所以它不作为中止条件。
 - **错误计数**：`info --verbose` 里通道状态的 `Transactions` 行写成 `N (M errors)`，`M` 把 NACK 也算进去，每扫一个没人应答的地址加一，所以它后面会跟一句说明。实测总线上只有一个器件时，扫一遍全范围增加 111。
 - **寄存器访问**：用一次 `i2c_transfer` 完成，先发指针字节，写后读靠 repeated START。没有使用 crate 的 `i2c_read_buffer` / `i2c_write_buffer`，固件 1.3 会拒绝它们。`write` 的 `--data` 必填；只想设置指针、不写数据，用 `i2c --tx <指针字节>`。
@@ -318,6 +319,8 @@ bus_hz = 250000
 - **`NO_POWER`**（`firmware_status=11`）：共享 VCC 默认关闭，先执行 `si104 vcc --on`。带设置开关的 `vcc` 执行后会回读状态，回读与请求不一致时 exit 1。
 
 对 SI104 自己的寄存器模式从机，16-bit 指针只有高字节为 `0x00` 的第 0 页默认可用。其它高字节要先用 `raw --interface <通道> --command 0x1C --payload <槽><高字节>` 做页映射，否则读为 0、写被忽略（技术手册 §8）。外部器件的 16-bit 寄存器地址不受此限。
+
+真机上，对 SI104 自己的寄存器模式从机**单次写 320 B 以上**，可能让适配器进入设备级故障，几分钟后自行恢复（它的寄存器镜像只有 256 B）。工具不拦截：`write` 和 `i2c --tx` 写入 320 B 以上时先给一行 `hint:`。这是对 SI104 自身从机实测到的，对其它器件是否同样触发没有测过。
 
 ## 测试
 
@@ -335,7 +338,7 @@ cargo test --release
 bash tests\cli_func_test.sh cli\target\release\si104.exe
 ```
 
-它逐项断言退出码和输出内容，覆盖三种从机模式的收发、寄存器读写（含 16-bit 指针的区分性检查）、`--rate` 的几种写法、profile（单发前后、= 形式、未知名、文件默认值）、主机命令拦截、SPI 回环、长发送、shell 的 `channel` / `rate` / `addr` / `read` / `write`、操作日志、`--json`、脚本（`--script`、`source`、`sleep`）、`watch`、VCC 断电时的报错等 164 项。过程中会把共享 VCC 断开再恢复（以 `--persist` 方式打开），用通道 0 和通道 2 做回环，结束时复位通道 2。Ctrl+C 的两项靠发送 SIGINT，只在 POSIX 上跑，Windows 上标 `skip`。
+它逐项断言退出码和输出内容，覆盖三种从机模式的收发、寄存器读写（含 16-bit 指针的区分性检查）、`--rate` 的几种写法、profile（单发前后、= 形式、未知名、文件默认值）、主机命令拦截、SPI 回环、长发送、shell 的 `channel` / `rate` / `addr` / `read` / `write`、操作日志、`--json`、脚本（`--script`、`source`、`sleep`）、`watch`、VCC 断电时的报错等 173 项。过程中会把共享 VCC 断开再恢复（以 `--persist` 方式打开），用通道 0 和通道 2 做回环，结束时复位通道 2。Ctrl+C 的两项靠发送 SIGINT，只在 POSIX 上跑，Windows 上标 `skip`。`== scripts` 一节要把临时目录写进脚本文件和管道，Git Bash 上那个目录是 MSYS 路径，原生程序打不开，所以先用 `cygpath -m` 转成 Windows 形式。
 
 ## 验证状态（2026-12-03）
 
@@ -385,6 +388,18 @@ shell 的 `profile` 命令是用管道把命令喂给 shell 实测的：`profile
 
 四个新功能（2026-12-05，macOS Apple Silicon，回环台架 IIC0 接 IIC2、SPI D0 接 D1）：`scan` 列出 8-bit 读写形式、`--json`、脚本（`--script`、`source`、`sleep`、Ctrl+C）和 `watch`，各一个提交。功能测试 164 项全过，单元测试 78 项，clippy 和 fmt 零警告。`--json` 逐条命令核对了 17 种形态，标准输出都恰好是一个对象，并用 Python 解析过。单元测试抓到一处设计错误并已改正：原先“纯数字的值输出成数字”会把 `data_hex` 的 `11223344` 当成数字，现在只有命令明确给出的数量才是数字。`watch` 的原地刷新在伪终端里看过转义序列，“ADC 抖动不算变化”有真机检查。Ctrl+C 在伪终端里按了三处：`sleep` 执行中（0.6 秒打断 3 秒的等待，shell 继续）、提示符处（取消当前输入）、`watch` 执行中（输出汇总后回到提示符）。功能测试脚本补了两处：通道 2 在做成从机前先复位（固件跨会话保持通道模式，之前这几项的结果取决于跑测试之前适配器留下的状态），Ctrl+C 的两项只在 POSIX 上跑。
 
+评审修正（2026-12-05 深夜，macOS Apple Silicon，同一台架）：四路并行审查（实现正确性、硬件语义、终端与跨平台、测试与工程）报的发现，逐条回到源码核实后再改，每一项都能单独回退。
+
+- `--timeout` 超过约 3 秒的部分以前不生效：等适配器回复的 USB 期限写死 3000 ms，SDK 到期报 USB 超时，并把有副作用的命令标成 `completion_unknown`。现在 `i2c`、`read`、`write`、`spi`、`spitx` 打开适配器后把期限设为 `--timeout` 加 1.5 秒（至少 3 秒）。正常总线上 `i2c --timeout 10000` 照常完成；卡死总线上的计时没有测，见下面的未验证。
+- I2C 的 `--timeout` 上限从 65535 收到 SDK 接受的 60000（`i2c`、`read`、`write`、`slave` 四处），越界由参数解析器拒绝，退出码 2；以前要等到 SDK 报错，退出码是 1。
+- `watch` 不再放行带 `--tx` 的 `i2c` / `spi`，哪怕只是一个指针字节。
+- `write` 和 `i2c --tx` 写入 320 B 以上时先给一行 `hint:`（`--json` 下进 `hints`）。台架上这两项检查打向没人应答的 0x71，那 320 字节没有上总线。
+- Ctrl+C 在终端里只回显一次：终端自己回显 `^C`，程序只补一个换行。输出进文件或管道时仍打 `^C` 标记给读它的脚本，单发命令不再打。伪终端里确认 `sleep` 被 Ctrl+C 打断后是一个 `^C` 加换行。
+- stdin 不是终端时（管道，或 Git Bash 的 mintty 窗口），启动摘要如实说没有提示符、补全和历史，不再写 Tab 补全。
+- 程序启动时开启 Windows 的 VT 处理，只在 Windows 上编译。
+
+功能测试 173 项全过（新增 9 项，连跑三遍一致）。`== scripts` 一节现在在 Git Bash 上把临时目录转成 Windows 路径；按读代码的结论，之前那里有 3 项在 Git Bash 上必然失败，这一点没在 Windows 上跑过。单元测试 82 项（新增 `journal::unlogged` 不落日志、Ctrl+C 停脚本、I2C 超时上限、USB 期限计算；连跑六遍，确认共用 Ctrl+C 标志的测试互不干扰），clippy 和 fmt 零警告。
+
 未验证：
 
 - **一台适配器都没插、以及多台适配器没指定 `--serial` 时的提示**：只有单元测试覆盖映射，没有插拔验证；实测过的只有“被占用”这一条路径。
@@ -394,6 +409,10 @@ shell 的 `profile` 命令是用管道把命令喂给 shell 实测的：`profile
 - **长发送的线上数据**：512 字节分块上传的固件完成记录已确认；该接口只发送不回读，仍需外部 SPI 采集确认线上数据与 CS 时序。
 - **VCC 回读与请求不一致的错误路径**：正常硬件操作未触发此故障。
 - **Linux 构建**：`build.rs` 已配置 Linux x64 的仓库内动态库搜索路径，尚未实际构建验证。macOS（Apple Silicon）已构建并在真机上跑通，见「macOS」。
-- **Windows 控制台下的 Ctrl+C**：`sleep`、`watch` 和脚本靠 `ctrlc` 接收控制台事件、在两次采样之间生效，这条路径只在 mac 上用 SIGINT 和伪终端验证过。Windows 终端里 `watch` 原地刷新那一行的显示（依赖 VT 转义序列）也没看过。
+- **Windows 控制台下的 Ctrl+C**：`sleep`、`watch` 和脚本靠 `ctrlc` 接收控制台事件、在两次采样之间生效，这条路径只在 mac 上用 SIGINT 和伪终端验证过。Windows 控制台自己回显 `^C` 之后程序补的那个换行会不会多出一个空行，也没看过。
+- **Windows 上的 VT 处理**：程序启动时开启 VT（传统 conhost 默认不开，`colored` 和 rustyline 都只在提示符处开）。这两行只在 Windows 上编译，本机只装了 mac 目标，没有交叉检查过；颜色和 `watch` 原地刷新那一行在 conhost 和 Windows Terminal 里的显示都没看过。
+- **Git Bash（mintty）里的 Ctrl+C**：mintty 给原生程序的是管道而不是控制台，Ctrl+C 能否送达 `sleep` / `watch` 没有验证。那里没有提示符和补全，交互 shell 请在 cmd / PowerShell / Windows Terminal 里用。
+- **卡死总线上 `--timeout` 大于 3 秒**：USB 期限跟着 `--timeout` 走，只核对了 SDK 源码并在正常总线上回归，没有在卡死的总线上计过时。
+- **功能测试在 Windows Git Bash 上**：`== scripts` 一节的路径转换分支没在 Git Bash 上跑过。
 - **`watch --json` 和脚本在 Windows 批处理里的用法**：只在 POSIX shell 下验证过。
 - **干净机器上的运行**：需要 VC++ Redistributable，未实测。
