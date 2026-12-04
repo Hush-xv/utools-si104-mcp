@@ -79,7 +79,7 @@ pub fn kv(fields: &[(&str, String)]) -> String {
 
 /// A field value as the text output shows it: a string as it is, a list
 /// spaced out.
-fn text(value: &Value) -> String {
+pub fn text(value: &Value) -> String {
     match value {
         Value::String(text) => text.clone(),
         Value::Array(items) => items.iter().map(text).collect::<Vec<_>>().join(" "),
@@ -320,8 +320,9 @@ pub fn document(captured: &Captured, ok: bool, exit_code: i32) -> Value {
 }
 
 /// `Register width` -> `register_width`: the key of a field in the JSON
-/// document. A key that is a word already (`data_hex`) stays as it is.
-fn snake(label: &str) -> String {
+/// document and on a line of `watch`. A key that is a word already
+/// (`data_hex`) stays as it is.
+pub fn snake(label: &str) -> String {
     label
         .to_ascii_lowercase()
         .split(|c: char| !c.is_ascii_alphanumeric())
