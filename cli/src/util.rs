@@ -260,6 +260,36 @@ pub fn is_scan_absent(e: &Error) -> bool {
     e.code == -10 && e.firmware_status == 7
 }
 
+/// `0x42 (0x84 W) (0x85 R)`: an address as `scan` lists it, 7-bit and in
+/// the 8-bit read and write forms a datasheet or a logic analyzer shows.
+pub fn address_forms(address: u8) -> String {
+    format!(
+        "0x{address:02X} (0x{:02X} W) (0x{:02X} R)",
+        address << 1,
+        address << 1 | 1
+    )
+}
+
+/// The way out of an address a master command refuses: `None` when it is
+/// a 10-bit one used as such. The 8-bit form of a datasheet is the common
+/// slip, so where the value could be one (0x10..=0xEF covers 7-bit
+/// 0x08..=0x77) the 7-bit address is named, and the 10-bit way out with it.
+pub fn address_hint(address: u64, addr10: bool) -> Option<String> {
+    if addr10 || address > 1023 {
+        return None;
+    }
+    let ten_bit = "this is a 10-bit address; add --addr10";
+    if (0x10..=0xEF).contains(&address) {
+        let seven = address >> 1;
+        return Some(format!(
+            "--address takes the 7-bit address: if {address:#04x} is the 8-bit form a datasheet lists, use {seven:#04x} ({:#04x} W, {:#04x} R); otherwise {ten_bit}",
+            seven << 1,
+            seven << 1 | 1
+        ));
+    }
+    Some(ten_bit.to_string())
+}
+
 /// An I/O error in English. The OS gives its message in the system
 /// language, and the rest of the output is English.
 pub fn io_reason(error: &std::io::Error) -> String {
@@ -609,6 +639,30 @@ mod tests {
         // No known next step: the caller keeps the full report.
         assert!(text(-4, 0).is_none());
         assert!(text(-8, 7).is_none());
+    }
+
+    #[test]
+    fn an_address_is_listed_in_its_three_forms() {
+        assert_eq!(address_forms(0x42), "0x42 (0x84 W) (0x85 R)");
+        assert_eq!(address_forms(0x50), "0x50 (0xA0 W) (0xA1 R)");
+        // The last 7-bit address scan probes; the shift must not overflow.
+        assert_eq!(address_forms(0x77), "0x77 (0xEE W) (0xEF R)");
+    }
+
+    #[test]
+    fn a_refused_address_is_shown_both_ways_out() {
+        // The 8-bit forms of 7-bit 0x42: the write form and the read form.
+        let hint = address_hint(0x84, false).unwrap();
+        assert!(hint.contains("use 0x42 (0x84 W, 0x85 R)"), "{hint}");
+        assert!(hint.ends_with("add --addr10"), "{hint}");
+        assert!(address_hint(0x85, false).unwrap().contains("use 0x42"));
+        // Outside the 8-bit range only the 10-bit reading is left.
+        assert_eq!(
+            address_hint(0x155, false).as_deref(),
+            Some("this is a 10-bit address; add --addr10")
+        );
+        // A 10-bit address used as one is simply out of range.
+        assert!(address_hint(0x400, true).is_none());
     }
 
     #[test]
