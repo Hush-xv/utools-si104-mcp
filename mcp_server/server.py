@@ -708,7 +708,24 @@ def _require_master(dev, channel, tool):
     ahead. The refusal is this server's, not the firmware's: nothing went to
     the bus, so no vendor code or status is attributed to it.
     """
-    cur = _decode_i2c_status(dev.status(channel))
+    raw = dev.status(channel)
+    if len(raw) < 32:
+        # The reply is shorter than the 32-byte GET_STATUS contract, so the
+        # channel state is unknown. Fail closed like the CLI does: a master
+        # configure onto an invisible slave is exactly what wedges the bus.
+        return {
+            "error": (
+                f"channel {channel} returned a short status reply "
+                f"({len(raw)} bytes); {tool} refuses to act with the channel state unknown"
+            ),
+            "hint": (
+                "32 bytes is the firmware's status contract (TM section 8); "
+                "retry, and free the channel with si104_i2c_control(channel="
+                f"{channel}, action='reset') if it keeps failing"
+            ),
+            "refused_before_bus": True,
+        }
+    cur = _decode_i2c_status(raw)
     if cur.get("initialized") and cur.get("role") == 1:
         return {
             "error": (
