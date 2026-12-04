@@ -347,10 +347,10 @@ pub enum Commands {
         /// Bus rate: 100k, 400k, 1m, or any rate 10000..1000000 (e.g. 250k or 250000)
         #[arg(long, conflicts_with_all = ["mode", "bus_hz"])]
         rate: Option<String>,
-        /// Preset 0 = 100k, 1 = 400k, 2 = 1M, 3 = custom (bus-hz applies); default 0 unless si104.toml sets it
+        /// Kept for compatibility with the SDK and the MCP server; `--rate` says the same in one option. Preset 0 = 100k, 1 = 400k, 2 = 1M, 3 = custom (bus-hz applies); default 0 unless si104.toml sets it
         #[arg(long)]
         mode: Option<u8>,
-        /// Bus rate in Hz for mode 3; default 100000 unless si104.toml sets it
+        /// Kept for compatibility with the SDK and the MCP server; `--rate 250k` says the same. Bus rate in Hz for mode 3; default 100000 unless si104.toml sets it
         #[arg(long)]
         bus_hz: Option<u32>,
         /// Whole-transaction budget in ms, 0..60000 (0 = the firmware default, 1000); must cover the wire time
@@ -379,10 +379,10 @@ pub enum Commands {
         /// Bus rate: 100k, 400k, 1m, or any rate 10000..1000000 (e.g. 250k or 250000)
         #[arg(long, conflicts_with_all = ["mode", "bus_hz"])]
         rate: Option<String>,
-        /// Preset 0 = 100k, 1 = 400k, 2 = 1M, 3 = custom (bus-hz applies); default 0 unless si104.toml sets it
+        /// Kept for compatibility with the SDK and the MCP server; `--rate` says the same in one option. Preset 0 = 100k, 1 = 400k, 2 = 1M, 3 = custom (bus-hz applies); default 0 unless si104.toml sets it
         #[arg(long)]
         mode: Option<u8>,
-        /// Bus rate in Hz for mode 3; default 100000 unless si104.toml sets it
+        /// Kept for compatibility with the SDK and the MCP server; `--rate 250k` says the same. Bus rate in Hz for mode 3; default 100000 unless si104.toml sets it
         #[arg(long)]
         bus_hz: Option<u32>,
     },
@@ -411,10 +411,10 @@ pub enum Commands {
         /// Bus rate: 100k, 400k, 1m, or any rate 10000..1000000 (e.g. 250k or 250000)
         #[arg(long, conflicts_with_all = ["mode", "bus_hz"])]
         rate: Option<String>,
-        /// Preset 0 = 100k, 1 = 400k, 2 = 1M, 3 = custom (bus-hz applies); default 0 unless si104.toml sets it
+        /// Kept for compatibility with the SDK and the MCP server; `--rate` says the same in one option. Preset 0 = 100k, 1 = 400k, 2 = 1M, 3 = custom (bus-hz applies); default 0 unless si104.toml sets it
         #[arg(long)]
         mode: Option<u8>,
-        /// Bus rate in Hz for mode 3; default 100000 unless si104.toml sets it
+        /// Kept for compatibility with the SDK and the MCP server; `--rate 250k` says the same. Bus rate in Hz for mode 3; default 100000 unless si104.toml sets it
         #[arg(long)]
         bus_hz: Option<u32>,
         /// Whole-transaction budget in ms, 0..60000 (0 = the firmware default, 1000); must cover the wire time
@@ -446,10 +446,10 @@ pub enum Commands {
         /// Bus rate: 100k, 400k, 1m, or any rate 10000..1000000 (e.g. 250k or 250000)
         #[arg(long, conflicts_with_all = ["mode", "bus_hz"])]
         rate: Option<String>,
-        /// Preset 0 = 100k, 1 = 400k, 2 = 1M, 3 = custom (bus-hz applies); default 0 unless si104.toml sets it
+        /// Kept for compatibility with the SDK and the MCP server; `--rate` says the same in one option. Preset 0 = 100k, 1 = 400k, 2 = 1M, 3 = custom (bus-hz applies); default 0 unless si104.toml sets it
         #[arg(long)]
         mode: Option<u8>,
-        /// Bus rate in Hz for mode 3; default 100000 unless si104.toml sets it
+        /// Kept for compatibility with the SDK and the MCP server; `--rate 250k` says the same. Bus rate in Hz for mode 3; default 100000 unless si104.toml sets it
         #[arg(long)]
         bus_hz: Option<u32>,
         /// Whole-transaction budget in ms, 0..60000 (0 = the firmware default, 1000); must cover the wire time
@@ -492,10 +492,10 @@ pub enum Commands {
         /// Bus rate: 100k, 400k, 1m, or any rate 10000..1000000 (e.g. 250k or 250000); the channel's current one when left out
         #[arg(long, conflicts_with_all = ["mode", "bus_hz"])]
         rate: Option<String>,
-        /// Preset 0 = 100k, 1 = 400k, 2 = 1M, 3 = custom (bus-hz applies); the channel's current one when left out
+        /// Kept for compatibility with the SDK and the MCP server; `--rate` says the same in one option. Preset 0 = 100k, 1 = 400k, 2 = 1M, 3 = custom (bus-hz applies); the channel's current one when left out
         #[arg(long)]
         mode: Option<u8>,
-        /// Bus rate in Hz for mode 3; the channel's current one when left out
+        /// Kept for compatibility with the SDK and the MCP server; `--rate 250k` says the same. Bus rate in Hz for mode 3; the channel's current one when left out
         #[arg(long)]
         bus_hz: Option<u32>,
         /// Whole-transaction budget in ms, 0..60000 (0 = the firmware default, 1000); the channel's current one when left out
