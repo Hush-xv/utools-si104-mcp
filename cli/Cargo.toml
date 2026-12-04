@@ -1,0 +1,27 @@
+[package]
+name = "si104-cli"
+version = "1.0.0"
+edition = "2021"
+# The oldest compiler that builds the dependencies (`home` 0.5 needs 1.88).
+rust-version = "1.88"
+description = "Command-line debug shell for the UTools-SI104 USB adapter"
+
+[dependencies]
+utools-si104 = { path = "../sdk/rust" }
+clap = { version = "4", features = ["derive", "env"] }
+clap_complete = "4"
+rustyline = "19"
+colored = "3"
+# Configuration file: the same three crates espflash uses for its TOML config.
+serde = { version = "1.0", features = ["derive"] }
+toml = "1.1.2"
+directories = "6.0"
+# Timestamps of the operation log, in local time (as probe-rs does).
+time = { version = "0.3", features = ["formatting", "local-offset"] }
+
+[[bin]]
+name = "si104"
+path = "src/main.rs"
+
+[profile.release]
+strip = true
