@@ -10,10 +10,12 @@
 # restores both if the script is interrupted. A second si104
 # process holding the adapter makes the checks fail with "USB access denied".
 # The path is made absolute: some checks run from another directory (the
-# profile ones), and the runtime DLLs sit next to the executable.
+# profile ones), and the runtime DLLs sit next to the executable. Already
+# absolute paths are kept, in either the Unix or the Windows form (the
+# latter is what pasting from Explorer gives).
 X="${1:?usage: cli_func_test.sh <si104.exe>}"
 case "$X" in
-    /*) ;;
+    /* | [A-Za-z]:[\\/]*) ;;
     *) X="$PWD/${X#./}" ;;
 esac
 pass=0
@@ -85,11 +87,16 @@ check() {
     fi
 }
 
-# check_in <dir> ...: run check with the command executed in <dir>.
+# check_in <dir> ...: run check with the command executed in <dir>. The
+# variable is set and unset around the call: env prefixes before a function
+# are restored by bash after it returns, but POSIX mode or another shell
+# would leak it into the later checks.
 check_in() {
     local dir="$1"
     shift
-    IN_DIR="$dir" check "$@"
+    IN_DIR="$dir"
+    check "$@"
+    unset IN_DIR
 }
 
 # check_not <name> <expected rc> <regex that must match> <regex that must not match> <arguments...>
