@@ -696,6 +696,34 @@ def si104_spi_transfer(
 # ---------------------------------------------------------------------- I2C
 
 
+def _require_master(dev, channel, tool):
+    """Refuse a master operation on a channel that is an initialized slave.
+
+    The firmware rejects the master configure (BAD_STATE) but leaves the
+    slave wedged: it stops acknowledging, later transfers time out, and the
+    bus stays stuck until the channel is reset or reconfigured. Seen on
+    hardware, reproducible every time. Refuse before any configure goes out.
+
+    Returns the structured error for the caller to hand back, or None to go
+    ahead. The refusal is this server's, not the firmware's: nothing went to
+    the bus, so no vendor code or status is attributed to it.
+    """
+    cur = _decode_i2c_status(dev.status(channel))
+    if cur.get("initialized") and cur.get("role") == 1:
+        return {
+            "error": (
+                f"channel {channel} is configured as an I2C slave "
+                f"(addr 0x{cur.get('slave_addr', 0):02X}); {tool} needs it as a master"
+            ),
+            "hint": (
+                f"free it with si104_i2c_control(channel={channel}, action='reset'), "
+                f"or use another channel; the slave was not touched"
+            ),
+            "refused_before_bus": True,
+        }
+    return None
+
+
 def _i2c_config(address, bus_hz, timeout_ms, mode=0, addr_10bit=False):
     # mode: 0 standard(100k) / 1 fast(400k) / 2 fast-plus(1M) / 3 custom(bus_hz applies) — TM §8
     return I2cConfig(
@@ -760,6 +788,9 @@ def si104_i2c_transfer(
     _check_i2c_args(channel, address, timeout_ms, bus_hz, mode, addr_10bit)
 
     def op(dev):
+        refused = _require_master(dev, channel, "si104_i2c_transfer")
+        if refused:
+            return refused
         dev.i2c_configure(
             channel, _i2c_config(address, bus_hz, timeout_ms, mode=mode, addr_10bit=addr_10bit)
         )
@@ -807,10 +838,14 @@ def si104_i2c_read_regs(
     Verified on hardware against a register-mode slave over the ch0<->ch1
     loopback. reg is 0..255 with reg_addr_16bit=false (single pointer byte);
     with reg_addr_16bit=true reg is 0..65535 and the pointer phase carries
-    two bytes MSB-first. size is at most 512 bytes (the transfer rx cap);
-    note the auto-increment is page-scoped to 256 B (TM section 8) — split
-    larger reads per page like si104_i2c_write_regs when the target device
-    follows SI104's own page semantics.
+    two bytes MSB-first (distinguished on hardware with a 16-bit-pointer
+    slave: [00][35] read 0x0035, not 0x0034+data). size is at most 512
+    bytes (the transfer rx cap); note the auto-increment is page-scoped to
+    256 B (TM section 8) — split larger reads per page like
+    si104_i2c_write_regs when the target device follows SI104's own page
+    semantics. The slave channel must be a master: on a channel configured
+    as an I2C slave this tool refuses without touching the bus, because the
+    firmware would wedge that slave.
     """
     _log_call(
         "si104_i2c_read_regs",
@@ -835,6 +870,9 @@ def si104_i2c_read_regs(
     _check_i2c_args(channel, address, timeout_ms, bus_hz, mode)
 
     def op(dev):
+        refused = _require_master(dev, channel, "si104_i2c_read_regs")
+        if refused:
+            return refused
         dev.i2c_configure(
             channel,
             _i2c_config(address, bus_hz, timeout_ms, mode=mode),
@@ -909,6 +947,9 @@ def si104_i2c_write_regs(
     _check_i2c_args(channel, address, timeout_ms, bus_hz, mode)
 
     def op(dev):
+        refused = _require_master(dev, channel, "si104_i2c_write_regs")
+        if refused:
+            return refused
         dev.i2c_configure(
             channel,
             _i2c_config(address, bus_hz, timeout_ms, mode=mode),
@@ -946,6 +987,9 @@ def si104_i2c_scan(
     _check_i2c_args(channel, first, 0, bus_hz, mode)
 
     def op(dev):
+        refused = _require_master(dev, channel, "si104_i2c_scan")
+        if refused:
+            return refused
         dev.i2c_configure(
             channel, _i2c_config(first, bus_hz, PROBE_TIMEOUT_MS, mode=mode)
         )
@@ -1106,18 +1150,24 @@ def si104_spi_tx_words(
     ] = False,
     timeout_ms: _SpiTimeout = 1000,
 ) -> TxWordsOut:
-    """Stream SPI words TX-only via the staged long-TX path (BEGIN/DATA/COMMIT; the bus starts on commit).
+    """Send SPI words, TX-only, in one long transfer.
 
     Use when: pushing more than 504 B out (LED strings, firmware images,
     stimulus patterns) — up to 1024 words of 8/16/32 bits per call.
-    Do NOT use when: you need to read back during the transfer (long-TX is
-    TX-only; use si104_spi_transfer) or the payload fits one normal
+    Do NOT use when: you need to read back during the transfer (TX-only;
+    use si104_spi_transfer) or the payload fits one normal
     transaction.
+
+    The SDK stages the upload (BEGIN/DATA/COMMIT; the bus starts on commit)
+    only above the 504-byte direct SPI TX cap. At or below it the words go
+    out through a normal transfer, which leaves no completion record:
+    si104_spi_control(action="tx_status") then reports an earlier long send,
+    not this one (hardware-verified).
 
     data_bits must be 8/16/32 (long-TX restriction, TM §7.1); tx_hex length
     must be a non-zero multiple of data_bits/8. Word assembly is
-    big-endian: first hex byte = word MSB (SPI wire order). Confirm
-    completion afterwards with si104_spi_control(action="tx_status").
+    big-endian: first hex byte = word MSB (SPI wire order). After a staged
+    send, confirm completion with si104_spi_control(action="tx_status").
     """
     _log_call("si104_spi_tx_words", serial=serial, tx_bytes=len(tx_hex) // 2, data_bits=data_bits, sclk_hz=sclk_hz)
     tx = _parse_hex(tx_hex, "tx_hex")
