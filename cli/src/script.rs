@@ -28,14 +28,18 @@ thread_local! {
 /// the file could not be read or a script tried to run it; 0 when every
 /// line ran, or one of them said `exit`, which ends the file and not the
 /// shell.
-pub fn run(path: &str, ctx: &mut Ctx, config: &Config) -> i32 {
+pub fn run(path: &str, ctx: &mut Ctx, config: &Config, json_errors: bool) -> i32 {
     // Asked before the file is read, so a nested `source` is refused the
     // same whether or not its file exists.
     if RUNNING.with(|running| running.replace(true)) {
         #[cfg(debug_assertions)]
         eprintln!("[debug] script::run: refused, a script is running: {path}");
-        ui::error(
+        ui::report_error(
+            "script",
             "a script cannot run another script: merge the two files, or run them one after the other",
+            2,
+            &[],
+            json_errors,
         );
         return 2;
     }
@@ -45,10 +49,13 @@ pub fn run(path: &str, ctx: &mut Ctx, config: &Config) -> i32 {
     let code = match text {
         Ok(text) => run_lines(&lines(&text), path, ctx, config),
         Err(error) => {
-            ui::error(&format!(
-                "cannot read {path}: {}",
-                crate::util::io_reason(&error)
-            ));
+            ui::report_error(
+                "script",
+                &format!("cannot read {path}: {}", crate::util::io_reason(&error)),
+                2,
+                &[],
+                json_errors,
+            );
             2
         }
     };
@@ -91,7 +98,7 @@ pub fn source(parts: &[&str], ctx: &mut Ctx, config: &Config) {
         return ui::error("usage: source FILE");
     };
     let own_line = crate::journal::suspend();
-    let code = run(path, ctx, config);
+    let code = run(path, ctx, config, false);
     crate::journal::restore(own_line);
     if code != 0 {
         crate::journal::exit(code);
@@ -140,8 +147,8 @@ mod tests {
 
     #[test]
     fn blank_lines_and_comments_do_not_run_and_numbers_stay() {
-        let text = "\u{feff}# top\r\nchannel 2\r\n\r\n  # indented\n  rate 400k  \n";
-        assert_eq!(lines(text), [(2, "channel 2"), (5, "rate 400k")]);
+        let text = "\u{feff}# top\r\nch 2\r\n\r\n  # indented\n  rate 400k  \n";
+        assert_eq!(lines(text), [(2, "ch 2"), (5, "rate 400k")]);
         assert_eq!(lines("a\n\nb"), [(1, "a"), (3, "b")]);
         assert_eq!(lines(""), []);
     }
@@ -149,9 +156,9 @@ mod tests {
     #[test]
     fn a_failing_line_stops_the_file_and_names_it() {
         let _turn = turn();
-        let (dir, path) = file("half.si104", "rate 9k\nchannel 2\n");
+        let (dir, path) = file("half.si104", "rate 9k\nch 2\n");
         let mut ctx = Ctx::default();
-        let code = run(&path, &mut ctx, &config());
+        let code = run(&path, &mut ctx, &config(), false);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(code, 2);
         assert_eq!(ctx.channel, 0, "the line after the failing one did not run");
@@ -160,9 +167,9 @@ mod tests {
     #[test]
     fn a_script_cannot_run_another() {
         let _turn = turn();
-        let (dir, path) = file("loop.si104", "source loop.si104\nchannel 2\n");
+        let (dir, path) = file("loop.si104", "source loop.si104\nch 2\n");
         let mut ctx = Ctx::default();
-        let code = run(&path, &mut ctx, &config());
+        let code = run(&path, &mut ctx, &config(), false);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(code, 2);
         assert_eq!(ctx.channel, 0, "the nested source ended the file");
@@ -171,21 +178,21 @@ mod tests {
     #[test]
     fn exit_ends_the_file_and_a_missing_file_is_a_usage_error() {
         let _turn = turn();
-        let (dir, path) = file("leave.si104", "channel 2\nexit\nchannel 3\n");
+        let (dir, path) = file("leave.si104", "ch 2\nexit\nch 3\n");
         let mut ctx = Ctx::default();
-        assert_eq!(run(&path, &mut ctx, &config()), 0);
+        assert_eq!(run(&path, &mut ctx, &config(), false), 0);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(ctx.channel, 2, "`exit` ended the file before the next line");
-        assert_eq!(run("no-such-file.si104", &mut ctx, &config()), 2);
+        assert_eq!(run("no-such-file.si104", &mut ctx, &config(), false), 2);
     }
 
     #[test]
     fn ctrl_c_stops_the_file_after_the_line_that_ran() {
         let _turn = turn();
-        let (dir, path) = file("stop.si104", "channel 2\nchannel 3\n");
+        let (dir, path) = file("stop.si104", "ch 2\nch 3\n");
         let mut ctx = Ctx::default();
         interrupt::raise();
-        let code = run(&path, &mut ctx, &config());
+        let code = run(&path, &mut ctx, &config(), false);
         interrupt::acknowledge();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(code, interrupt::EXIT_CODE);

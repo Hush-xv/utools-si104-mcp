@@ -155,7 +155,7 @@ npx @modelcontextprotocol/inspector .venv\Scripts\python.exe mcp_server\server.p
 
 ## 命令行工具（Rust CLI）
 
-仓库还带一个不经 AI 的命令行工具，行为与这里的 14 个工具一致：17 个子命令，外加一个带补全和灰字提示的交互 shell。同一条命令既能一行行敲，也能写进脚本文件跑（`--script`）；要给脚本读结果时加 `--json`，每条命令输出一个 JSON 对象；要盯一个寄存器时用 `watch`，有变化才打印。构建方法和用法见 [`cli/README.md`](cli/README.md)。
+仓库还带一个不经 AI 的命令行工具，行为与这里的 14 个工具一致：18 个子命令（另有隐藏的 `i2c` 裸传输命令），外加一个带补全和灰字提示的交互 shell。同一条命令既能一行行敲，也能写进脚本文件跑（`--script`）；要给脚本读结果时加 `--json`，每条命令输出一个 JSON 对象；要盯一个寄存器时用 `watch`，有变化才打印。构建方法和用法见 [`cli/README.md`](cli/README.md)。
 
 ```bat
 cd cli

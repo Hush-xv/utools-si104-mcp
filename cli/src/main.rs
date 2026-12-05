@@ -21,6 +21,7 @@
 mod config;
 mod interrupt;
 mod journal;
+mod regmap;
 mod script;
 mod shell;
 mod ui;
@@ -78,14 +79,14 @@ pub struct Ctx {
     /// Explicit startup or shell adapter choice. Some(None) selects auto.
     pub serial_override: Option<Option<String>>,
     pub profile: Option<String>,
-    /// Channel used by commands that accept `--channel` and were not given
-    /// one. The interactive shell can change it with `channel N`.
+    /// Channel used by commands that accept `--ch` and were not given
+    /// one. The interactive shell can change it with `ch N`.
     pub channel: u32,
-    /// Speed for the I2C commands when `--mode` / `--bus-hz` are not given.
+    /// Speed for the I2C commands when `--rate` is not given.
     pub mode: u8,
     pub bus_hz: u32,
     /// I2C target device address the interactive shell's `addr` word
-    /// selected; the commands that take `--address` use it when the option
+    /// selected; the commands that take `--addr` use it when the option
     /// is not given.
     pub addr: Option<u64>,
     /// Role of the session channel as of the last status query: `Some(true)`
@@ -95,44 +96,49 @@ pub struct Ctx {
     /// `--json` at startup: each command of the session prints a JSON
     /// object. A line's own `--json` adds to it.
     pub json: bool,
+    /// The register map loaded in this shell session, if any.
+    pub active_regmap: Option<regmap::ActiveRegMap>,
+    /// Parsed map for the command currently running in the shell.
+    pub pending_regmap: Option<regmap::RegMap>,
 }
 
 /// Copyable examples shown at the end of `--help`.
 const ROOT_EXAMPLES: &str = concat!(
     "Examples:\n",
-    "  si104                                      Interactive shell; `help quickstart` lists the common steps\n",
-    "  si104 scan                                  List the I2C addresses that answer on channel 0\n",
-    "  si104 read --address 0x45 --reg 0x20 --size 4\n",
-    "  si104 write --address 0x45 --reg 0x20 --data 11223344\n",
+    "  si104                                        Interactive shell; `help quickstart` lists the common steps\n",
+    "  si104 scan                                   List the I2C addresses that answer on channel 0\n",
+    "  si104 read 0x20 4 --addr 0x45                Read 4 bytes at register 0x20\n",
+    "  si104 write 0x20 11 22 33 44 --addr 0x45     Write four bytes to register 0x20\n",
     // `--tx` is a byte string: 20 is the one register-pointer byte, where
     // 2000 would be two bytes and write 0x00 into register 0x20.
-    "  si104 i2c --address 0x45 --tx 20 --rx 2      Point at register 0x20, then read 2 bytes\n",
+    "  si104 i2c --addr 0x45 --tx 20 --rx 2         Point at register 0x20, then read 2 bytes\n",
     "  si104 spi --tx a55a --rx 2                   Check a D0-to-D1 loopback connection\n",
     "  si104 --script init.si104                    Run the shell lines of a file; stop at the first that fails\n",
 );
 const I2C_EXAMPLES: &str = concat!(
     "Examples:\n",
-    "  si104 i2c --address 0x45 --tx 20 --rx 2         Point at register 0x20, then read 2 bytes (what `read --reg 0x20 --size 2` does)\n",
-    "  si104 i2c --address 0x45 --tx aabbccdd           Write only: these 4 bytes, nothing read\n",
-    "  si104 i2c --address 0x45 --rx 16 --rate 400k    Read only, at 400 kHz\n",
+    "  si104 i2c --addr 0x45 --tx 20 --rx 2         Point at register 0x20, then read 2 bytes (what `read 0x20 2` does)\n",
+    "  si104 i2c --addr 0x45 --tx aabbccdd          Write only: these 4 bytes, nothing read\n",
+    "  si104 i2c --addr 0x45 --rx 16 --rate 400k    Read only, at 400 kHz\n",
 );
 const READ_REGS_EXAMPLES: &str = concat!(
     "Examples:\n",
-    "  si104 read --address 0x45 --reg 0x20 --size 4\n",
-    "  si104 read --address 0x45 --reg 0x1234 --reg16 --size 2    16-bit register address\n",
-    "  si104 read --address 0x155 --addr10 --reg 0x20           10-bit device address\n",
+    "  si104 read 0x20 4 --addr 0x45              Read 4 bytes at register 0x20\n",
+    "  si104 read 0x1234 2 --reg16 --addr 0x45    16-bit register address\n",
+    "  si104 read 0x20 --addr10 --addr 0x155      10-bit device address\n",
 );
 const WRITE_REGS_EXAMPLES: &str = concat!(
     "Examples:\n",
-    "  si104 write --address 0x45 --reg 0x20 --data 11223344\n",
-    "  si104 write --address 0x155 --addr10 --reg 0x20 --data aa\n",
+    "  si104 write 0x20 11 22 33 44 --addr 0x45   Write four bytes to register 0x20\n",
+    "  si104 write 0x20 aa --addr10 --addr 0x155  Write one byte, 10-bit device addressing\n",
 );
 const SLAVE_EXAMPLES: &str = concat!(
     "Examples:\n",
-    "  si104 slave --channel 2 --action configure --addr 0x42          Raw-mode slave at 0x42\n",
-    "  si104 slave --channel 2 --action write --data cafebabe          Raw mode: what a master then reads, `i2c --address 0x42 --rx 4`\n",
-    "  si104 slave --channel 2 --action read --size 4                  Raw mode: what a master wrote; take it before a scan or a master read\n",
-    "  si104 slave --channel 2 --action push --addr 0x42 --data aabb   Mailbox mode\n",
+    "  si104 slave configure 0x42 --ch 2 --logic raw\n",
+    "  si104 slave write cafebabe --ch 2                Data a master will read\n",
+    "  si104 slave read 4 --ch 2                        Data a master wrote\n",
+    "  si104 slave push aabb --ch 2                     Add bytes to the mailbox\n",
+    "\nWithout --ch the session channel is used, or the adapter's one slave channel when the session channel is a master.\n",
 );
 const SPI_EXAMPLES: &str = concat!(
     "Examples:\n",
@@ -141,8 +147,8 @@ const SPI_EXAMPLES: &str = concat!(
 );
 const RAW_EXAMPLES: &str = concat!(
     "Examples:\n",
-    "  si104 raw --interface 0 --command 0x1F          Query the shared VCC rail\n",
-    "  si104 raw --interface 2 --command 0x1C --payload 0001    Map register high byte 0x01 into slot 0 (TM section 8)\n",
+    "  si104 raw 0 0x1F          Query the shared VCC rail\n",
+    "  si104 raw 2 0x1C 0001     Map register high byte 0x01 into slot 0 (TM section 8)\n",
 );
 const VCC_EXAMPLES: &str = concat!(
     "Examples:\n",
@@ -168,17 +174,26 @@ const INFO_EXAMPLES: &str = concat!(
     "Examples:\n",
     "  si104 info                             Model, protocol, each channel's role and the pull-up supply\n",
     "  si104 info --verbose                   Also identity, counters, capabilities and channel status\n",
+    "  si104 info --iic 2                      Channel 2 status\n",
+);
+const MAP_EXAMPLES: &str = concat!(
+    "Examples:\n",
+    "  si104 map examples/slave-register.toml    Set up a register slave from a file\n",
+    "\nUse another channel as the master. In the shell, `map` also selects the slave address.\nMap access rules apply to this shell's read/write only; other masters bypass them.\n",
 );
 const SCAN_EXAMPLES: &str = concat!(
     "Examples:\n",
     "  si104 scan                             Channel 0 at 100 kHz, addresses 0x08..0x77\n",
-    "  si104 scan --channel 2 --rate 400k     Another channel, faster\n",
+    "  si104 scan --ch 2 --rate 400k          Another channel, faster\n",
     "  si104 scan --first 0x20 --last 0x2f    One range of addresses only\n",
 );
-const RECOVER_EXAMPLES: &str = concat!(
+const RESET_EXAMPLES: &str = concat!(
     "Examples:\n",
-    "  si104 recover --channel 2 --action reset    Channel 2 back to a fresh master\n",
-    "  si104 recover --channel 2 --action abort    Cancel a transfer that does not finish\n",
+    "  si104 reset --ch 2    Reset channel 2 to master mode\n",
+);
+const ABORT_EXAMPLES: &str = concat!(
+    "Examples:\n",
+    "  si104 abort --ch 2    Cancel a stuck transfer\n",
 );
 const SPITX_EXAMPLES: &str = concat!(
     "Examples:\n",
@@ -195,10 +210,10 @@ const SPISTOP_EXAMPLES: &str = concat!(
 );
 const WATCH_EXAMPLES: &str = concat!(
     "Examples:\n",
-    "  si104 watch read --reg 0x20 --size 4         Channel 0, every 500 ms, until Ctrl+C\n",
-    "  si104 watch read --reg 0x20 --size 4 --interval 200ms\n",
-    "  si104 watch vcc --count 10                   The pull-up supply, ten samples\n",
-    "  si104 watch --interval 1s scan               The options go before the command as well\n",
+    "  si104 watch read 0x20 4 --addr 0x45                   Channel 0, every 500 ms, until Ctrl+C\n",
+    "  si104 watch read 0x20 4 --interval 200ms --addr 0x45\n",
+    "  si104 watch vcc --count 10                            The pull-up supply, ten samples\n",
+    "  si104 watch --interval 1s scan                        The options go before the command as well\n",
 );
 
 #[derive(Parser)]
@@ -211,34 +226,53 @@ const WATCH_EXAMPLES: &str = concat!(
 pub struct Cli {
     /// Adapter serial; also read from SI104_SERIAL and si104.toml. Omit to
     /// use the first adapter found
-    #[arg(long, global = true, env = "SI104_SERIAL")]
+    #[arg(
+        long,
+        global = true,
+        env = "SI104_SERIAL",
+        help_heading = "Global options"
+    )]
     pub serial: Option<String>,
 
     /// Use named connection and I2C defaults from si104.toml. Global, so it
     /// reads the same before or after the command; inside the interactive
     /// shell it only applies at start (switch with `profile NAME`)
-    #[arg(long, global = true, value_name = "NAME")]
+    #[arg(
+        long,
+        global = true,
+        value_name = "NAME",
+        help_heading = "Global options"
+    )]
     pub profile: Option<String>,
 
     /// Also write the operation log to the default folder: one file per day
     /// for one-shot commands; the interactive shell writes one per session
     /// there unless --no-log is given (a shell fed from a pipe uses the day's file)
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help_heading = "Global options")]
     pub log: bool,
 
     /// Append the operation log to this file
-    #[arg(long, global = true, value_name = "FILE")]
+    #[arg(
+        long,
+        global = true,
+        value_name = "FILE",
+        help_heading = "Global options"
+    )]
     pub log_file: Option<std::path::PathBuf>,
 
     /// Leave no file behind: no operation log and no saved input history
     /// (the interactive shell writes both by default)
-    #[arg(long, global = true, conflicts_with_all = ["log", "log_file"])]
+    #[arg(
+        long,
+        global = true,
+        conflicts_with_all = ["log", "log_file"],
+        help_heading = "Global options"
+    )]
     pub no_log: bool,
 
-    /// Print one JSON object per command instead of text: its key=value
-    /// fields at the top level, titled blocks under "blocks", errors under
-    /// "errors". The commands only; the shell's own words stay text
-    #[arg(long, global = true)]
+    /// Print one versioned JSON object per command, with structured failures;
+    /// the shell's own words stay text
+    #[arg(long, global = true, help_heading = "Global options")]
     pub json: bool,
 
     /// Run the shell lines of this file in a fresh session, then exit. The
@@ -261,14 +295,7 @@ pub enum SlaveAction {
     Configure,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-#[value(rename_all = "kebab-case")]
-pub enum I2cControlAction {
-    Abort,
-    Reset,
-}
-
-/// The slave logic modes by name, as `--slave-mode` takes them. The numbers
+/// The slave logic modes by name, as `--logic` takes them. The numbers
 /// still work, as aliases.
 #[derive(Clone, Copy, Debug, ValueEnum)]
 pub enum SlaveMode {
@@ -280,44 +307,44 @@ pub enum SlaveMode {
     Register,
 }
 
-/// `--slave-mode` reads the mode's name, or its number, as the SDK takes it.
+/// `--logic` reads the mode's name, or its number, as the SDK takes it.
 fn slave_mode_parser() -> impl clap::builder::TypedValueParser<Value = u8> + 'static {
     clap::builder::EnumValueParser::<SlaveMode>::new().map(|mode| mode as u8)
 }
 
 #[derive(Clone, Subcommand)]
 pub enum Commands {
-    /// Generate shell completion scripts
+    /// Generate completion scripts
     #[command(name = "comp", after_help = COMP_EXAMPLES)]
     Completions { shell: Shell },
 
-    /// Show the effective configuration (`show` may be left out)
+    /// Show effective configuration
     #[command(name = "config", after_help = CONFIG_EXAMPLES)]
     Config {
         #[command(subcommand)]
         command: Option<ConfigCommands>,
     },
 
-    /// List the adapters connected over USB
+    /// List connected adapters
     #[command(name = "list", after_help = LIST_EXAMPLES)]
     Enumerate,
 
-    /// Identify the adapter; --verbose prints full diagnostics
+    /// Show adapter details
     #[command(name = "info", after_help = INFO_EXAMPLES)]
     Info {
-        /// I2C channel 0-3 (default: the shell's session channel, else the [i2c] channel from si104.toml, else 0)
-        #[arg(long)]
+        /// Show only this I2C channel's status, 0-3
+        #[arg(long = "iic")]
         channel: Option<u32>,
         /// Include runtime data, capabilities, limits and all status fields
         #[arg(long)]
         verbose: bool,
     },
 
-    /// Read the shared VCC rail; --on / --off change it
+    /// Read or set the shared VCC supply
     #[command(name = "vcc", after_help = VCC_EXAMPLES)]
     Vcc {
-        /// I2C channel 0-3 (default: the shell's session channel, else the [i2c] channel from si104.toml, else 0)
-        #[arg(long)]
+        /// I2C channel, 0-3; default: session/config (0)
+        #[arg(long = "ch")]
         channel: Option<u32>,
         /// Turn the output on
         #[arg(long)]
@@ -330,32 +357,30 @@ pub enum Commands {
         persist: bool,
     },
 
-    /// I2C master transaction: write, then read after a repeated START
-    #[command(name = "i2c", after_help = I2C_EXAMPLES)]
+    /// Send an I2C transfer
+    ///
+    /// Hidden from help and completion: `read` / `write` are the register
+    /// way, and this raw form is for devices and slaves without register
+    /// pointers. Still fully functional; `si104 i2c --help` documents it.
+    #[command(name = "i2c", hide = true, after_help = I2C_EXAMPLES)]
     I2c {
-        /// I2C channel 0-3 (default: the shell's session channel, else the [i2c] channel from si104.toml, else 0)
-        #[arg(long)]
+        /// I2C channel, 0-3; default: session/config (0)
+        #[arg(long = "ch")]
         channel: Option<u32>,
         /// Target device address; defaults to the shell's `addr` when one is set
-        #[arg(long)]
+        #[arg(long = "addr")]
         address: Option<String>,
         /// Hex bytes to write, at most 504 (`20` is one byte, `2000` is two)
         #[arg(long)]
         tx: Option<String>,
-        /// Bytes to read, 0..512 (506 with --vcc-mon)
-        #[arg(long, default_value_t = 0)]
+        /// Bytes to read, 0..512 (506 with --vcc-mon); decimal or `0x` hex
+        #[arg(long, default_value_t = 0, value_parser = util::parse_count)]
         rx: u32,
-        /// Bus rate: 100k, 400k, 1m, or any rate 10000..1000000 (e.g. 250k or 250000)
-        #[arg(long, conflicts_with_all = ["mode", "bus_hz"])]
+        /// I2C rate: 100k, 400k, 1m or 10k-1m (e.g. 250k)
+        #[arg(long)]
         rate: Option<String>,
-        /// Kept for compatibility with the SDK and the MCP server; `--rate` says the same in one option. Preset 0 = 100k, 1 = 400k, 2 = 1M, 3 = custom (bus-hz applies); default 0 unless si104.toml sets it
-        #[arg(long)]
-        mode: Option<u8>,
-        /// Kept for compatibility with the SDK and the MCP server; `--rate 250k` says the same. Bus rate in Hz for mode 3; default 100000 unless si104.toml sets it
-        #[arg(long)]
-        bus_hz: Option<u32>,
-        /// Whole-transaction budget in ms, 0..60000 (0 = the firmware default, 1000); must cover the wire time
-        #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u16).range(0..=60_000))]
+        /// Timeout in ms (or with a unit: 500ms, 2s); 0 uses the 1000 ms default
+        #[arg(long, default_value_t = 1000, value_parser = util::parse_i2c_timeout)]
         timeout: u16,
         /// 10-bit addressing
         #[arg(long)]
@@ -365,11 +390,11 @@ pub enum Commands {
         vcc_mon: bool,
     },
 
-    /// Probe 7-bit addresses and list the ones that ACK
+    /// Find I2C devices; the shell selects a single match
     #[command(name = "scan", after_help = SCAN_EXAMPLES)]
     Scan {
-        /// I2C channel 0-3 (default: the shell's session channel, else the [i2c] channel from si104.toml, else 0)
-        #[arg(long)]
+        /// I2C channel, 0-3; default: session/config (0)
+        #[arg(long = "ch")]
         channel: Option<u32>,
         /// First address to probe
         #[arg(long, default_value = "0x08")]
@@ -377,110 +402,92 @@ pub enum Commands {
         /// Last address to probe
         #[arg(long, default_value = "0x77")]
         last: String,
-        /// Bus rate: 100k, 400k, 1m, or any rate 10000..1000000 (e.g. 250k or 250000)
-        #[arg(long, conflicts_with_all = ["mode", "bus_hz"])]
+        /// I2C rate: 100k, 400k, 1m or 10k-1m (e.g. 250k)
+        #[arg(long)]
         rate: Option<String>,
-        /// Kept for compatibility with the SDK and the MCP server; `--rate` says the same in one option. Preset 0 = 100k, 1 = 400k, 2 = 1M, 3 = custom (bus-hz applies); default 0 unless si104.toml sets it
-        #[arg(long)]
-        mode: Option<u8>,
-        /// Kept for compatibility with the SDK and the MCP server; `--rate 250k` says the same. Bus rate in Hz for mode 3; default 100000 unless si104.toml sets it
-        #[arg(long)]
-        bus_hz: Option<u32>,
     },
 
-    /// Read registers: `read REG [SIZE]` in the shell, or --reg with --size
+    /// Read device registers
     #[command(name = "read", after_help = READ_REGS_EXAMPLES)]
     ReadRegs {
-        /// I2C channel 0-3 (default: the shell's session channel, else the [i2c] channel from si104.toml, else 0)
-        #[arg(long)]
+        /// I2C channel, 0-3; default: session/config (0)
+        #[arg(long = "ch")]
         channel: Option<u32>,
         /// Target device address; defaults to the shell's `addr` when one is set
-        #[arg(long)]
+        #[arg(long = "addr")]
         address: Option<String>,
         /// Use 10-bit device addressing (allows addresses 0..0x3ff)
         #[arg(long)]
         addr10: bool,
         /// Register to read
-        #[arg(long)]
+        #[arg(value_name = "REG")]
         reg: String,
-        /// Bytes to read, 1..512
-        #[arg(long, default_value_t = 1)]
+        /// Bytes to read, 1..512; decimal or `0x` hex
+        #[arg(value_name = "SIZE", default_value_t = 1, value_parser = util::parse_count)]
         size: u32,
         /// 2-byte register pointer, MSB first
         #[arg(long)]
         reg16: bool,
-        /// Bus rate: 100k, 400k, 1m, or any rate 10000..1000000 (e.g. 250k or 250000)
-        #[arg(long, conflicts_with_all = ["mode", "bus_hz"])]
+        /// I2C rate: 100k, 400k, 1m or 10k-1m (e.g. 250k)
+        #[arg(long)]
         rate: Option<String>,
-        /// Kept for compatibility with the SDK and the MCP server; `--rate` says the same in one option. Preset 0 = 100k, 1 = 400k, 2 = 1M, 3 = custom (bus-hz applies); default 0 unless si104.toml sets it
-        #[arg(long)]
-        mode: Option<u8>,
-        /// Kept for compatibility with the SDK and the MCP server; `--rate 250k` says the same. Bus rate in Hz for mode 3; default 100000 unless si104.toml sets it
-        #[arg(long)]
-        bus_hz: Option<u32>,
-        /// Whole-transaction budget in ms, 0..60000 (0 = the firmware default, 1000); must cover the wire time
-        #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u16).range(0..=60_000))]
+        /// Timeout in ms (or with a unit: 500ms, 2s); 0 uses the 1000 ms default
+        #[arg(long, default_value_t = 1000, value_parser = util::parse_i2c_timeout)]
         timeout: u16,
     },
 
-    /// Write registers: `write REG DATA` in the shell, or --reg with --data
+    /// Write device registers
     #[command(name = "write", after_help = WRITE_REGS_EXAMPLES)]
     WriteRegs {
-        /// I2C channel 0-3 (default: the shell's session channel, else the [i2c] channel from si104.toml, else 0)
-        #[arg(long)]
+        /// I2C channel, 0-3; default: session/config (0)
+        #[arg(long = "ch")]
         channel: Option<u32>,
         /// Target device address; defaults to the shell's `addr` when one is set
-        #[arg(long)]
+        #[arg(long = "addr")]
         address: Option<String>,
         /// Use 10-bit device addressing (allows addresses 0..0x3ff)
         #[arg(long)]
         addr10: bool,
         /// Register to write
-        #[arg(long)]
+        #[arg(value_name = "REG")]
         reg: String,
-        /// Hex bytes to write, 1..502
-        #[arg(long)]
-        data: String,
+        /// Hex bytes to write, 1..502; separate bytes with spaces or combine them, and each may carry `0x`
+        #[arg(value_name = "DATA", num_args = 1..)]
+        data: Vec<String>,
         /// 2-byte register pointer, MSB first
         #[arg(long)]
         reg16: bool,
-        /// Bus rate: 100k, 400k, 1m, or any rate 10000..1000000 (e.g. 250k or 250000)
-        #[arg(long, conflicts_with_all = ["mode", "bus_hz"])]
+        /// I2C rate: 100k, 400k, 1m or 10k-1m (e.g. 250k)
+        #[arg(long)]
         rate: Option<String>,
-        /// Kept for compatibility with the SDK and the MCP server; `--rate` says the same in one option. Preset 0 = 100k, 1 = 400k, 2 = 1M, 3 = custom (bus-hz applies); default 0 unless si104.toml sets it
-        #[arg(long)]
-        mode: Option<u8>,
-        /// Kept for compatibility with the SDK and the MCP server; `--rate 250k` says the same. Bus rate in Hz for mode 3; default 100000 unless si104.toml sets it
-        #[arg(long)]
-        bus_hz: Option<u32>,
-        /// Whole-transaction budget in ms, 0..60000 (0 = the firmware default, 1000); must cover the wire time
-        #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u16).range(0..=60_000))]
+        /// Timeout in ms (or with a unit: 500ms, 2s); 0 uses the 1000 ms default
+        #[arg(long, default_value_t = 1000, value_parser = util::parse_i2c_timeout)]
         timeout: u16,
     },
 
-    /// I2C slave channel: configure it, then move buffer data (`write` is
-    /// what a master reads, `read` is what a master wrote). On a channel
-    /// that already is a slave, options left out keep what it has
+    /// Load a register map and set up its slave channel
+    #[command(name = "map", after_help = MAP_EXAMPLES)]
+    Map {
+        /// Register map TOML file
+        #[arg(value_name = "FILE")]
+        file: std::path::PathBuf,
+    },
+
+    /// Configure a slave or access its buffers
     #[command(name = "slave", after_help = SLAVE_EXAMPLES)]
     Slave {
-        /// I2C channel 0-3 (default: the shell's session channel, else the [i2c] channel from si104.toml, else 0)
-        #[arg(long)]
+        /// I2C channel, 0-3; default: session/config (0)
+        #[arg(long = "ch")]
         channel: Option<u32>,
-        /// read | write | push | pop | configure
-        #[arg(long, value_enum)]
+        /// Action: configure, read, write, push or pop
+        #[arg(value_enum, value_name = "ACTION")]
         action: SlaveAction,
-        /// Slave address; the channel's current one when left out, 0x30 for a channel that is not a slave yet
-        #[arg(long)]
-        addr: Option<String>,
-        /// Slave logic mode; the channel's current one when left out (push/pop need mailbox). 0, 1 and 2 also work
-        #[arg(long = "slave-mode", value_parser = slave_mode_parser())]
+        /// Mode: raw, mailbox or register; push/pop use mailbox
+        #[arg(long = "logic", value_parser = slave_mode_parser())]
         slave_mode: Option<u8>,
-        /// Bytes to fetch for read/pop, 1..512
-        #[arg(long, default_value_t = 1)]
-        size: u32,
-        /// Hex bytes to send for write/push, 1..256
-        #[arg(long)]
-        data: Option<String>,
+        /// Address, hex data or byte count, depending on ACTION
+        #[arg(value_name = "VALUE")]
+        value: Option<String>,
         /// Register-mode slave uses 16-bit register pointers
         #[arg(long)]
         reg16: bool,
@@ -490,39 +497,38 @@ pub enum Commands {
         /// Register-mode slave words are big-endian
         #[arg(long)]
         big_endian: bool,
-        /// Bus rate: 100k, 400k, 1m, or any rate 10000..1000000 (e.g. 250k or 250000); the channel's current one when left out
-        #[arg(long, conflicts_with_all = ["mode", "bus_hz"])]
+        /// I2C rate: 100k, 400k, 1m or 10k-1m (e.g. 250k); the channel's current one when left out
+        #[arg(long)]
         rate: Option<String>,
-        /// Kept for compatibility with the SDK and the MCP server; `--rate` says the same in one option. Preset 0 = 100k, 1 = 400k, 2 = 1M, 3 = custom (bus-hz applies); the channel's current one when left out
-        #[arg(long)]
-        mode: Option<u8>,
-        /// Kept for compatibility with the SDK and the MCP server; `--rate 250k` says the same. Bus rate in Hz for mode 3; the channel's current one when left out
-        #[arg(long)]
-        bus_hz: Option<u32>,
-        /// Whole-transaction budget in ms, 0..60000 (0 = the firmware default, 1000); the channel's current one when left out
-        #[arg(long, value_parser = clap::value_parser!(u16).range(0..=60_000))]
+        /// Timeout in ms (or with a unit: 500ms, 2s), 0..60000; omitted keeps current
+        #[arg(long, value_parser = util::parse_i2c_timeout)]
         timeout: Option<u16>,
     },
 
-    /// Abort or reset an I2C channel (reset clears its config)
-    #[command(name = "recover", after_help = RECOVER_EXAMPLES)]
-    I2cControl {
-        /// I2C channel 0-3 (default: the shell's session channel, else the [i2c] channel from si104.toml, else 0)
-        #[arg(long)]
+    /// Reset a channel and clear its config
+    #[command(name = "reset", after_help = RESET_EXAMPLES)]
+    I2cReset {
+        /// I2C channel, 0-3; default: session/config (0)
+        #[arg(long = "ch")]
         channel: Option<u32>,
-        /// abort | reset
-        #[arg(long, value_enum)]
-        action: I2cControlAction,
     },
 
-    /// SPI full-duplex transfer
+    /// Abort an I2C transfer
+    #[command(name = "abort", after_help = ABORT_EXAMPLES)]
+    I2cAbort {
+        /// I2C channel, 0-3; default: session/config (0)
+        #[arg(long = "ch")]
+        channel: Option<u32>,
+    },
+
+    /// Send and receive SPI data
     #[command(name = "spi", after_help = SPI_EXAMPLES)]
     Spi {
         /// Hex bytes to clock out, at most 504
         #[arg(long)]
         tx: Option<String>,
-        /// Bytes to clock in, 0..512
-        #[arg(long, default_value_t = 0)]
+        /// Bytes to clock in, 0..512; decimal or `0x` hex
+        #[arg(long, default_value_t = 0, value_parser = util::parse_count)]
         rx: u32,
         /// Clock: 50000..40000000 Hz, with an optional k / m suffix (e.g. 50k, 10M)
         #[arg(long, default_value = "1000000")]
@@ -542,12 +548,12 @@ pub enum Commands {
         /// Chip select is active high
         #[arg(long)]
         cs_high: bool,
-        /// Whole-transaction budget in ms, 1..60000; must cover the wire time
-        #[arg(long, default_value_t = 1000)]
+        /// Whole-transaction budget in ms (or with a unit: 500ms, 2s), 1..60000; must cover the wire time
+        #[arg(long, default_value_t = 1000, value_parser = util::parse_timeout_ms)]
         timeout: u32,
     },
 
-    /// Send words only, in one long transfer (no read-back)
+    /// Send SPI words without reading back
     #[command(name = "spitx", after_help = SPITX_EXAMPLES)]
     SpiTxWords {
         /// Hex bytes to send, big-endian per word
@@ -571,35 +577,34 @@ pub enum Commands {
         /// Chip select is active high
         #[arg(long)]
         cs_high: bool,
-        /// Whole-transaction budget in ms, 1..60000; must cover the wire time
-        #[arg(long, default_value_t = 1000)]
+        /// Whole-transaction budget in ms (or with a unit: 500ms, 2s), 1..60000; must cover the wire time
+        #[arg(long, default_value_t = 1000, value_parser = util::parse_timeout_ms)]
         timeout: u32,
     },
 
-    /// State of the last long send (a `spitx` over 504 bytes); the adapter
-    /// keeps that record across sessions
+    /// Show long-send status
     #[command(name = "spist", after_help = SPIST_EXAMPLES)]
     SpiStatus,
 
-    /// Cancel a long send or a running transfer
+    /// Stop a long send or transfer
     #[command(name = "spistop", after_help = SPISTOP_EXAMPLES)]
     SpiAbort,
 
-    /// Vendor request passthrough
+    /// Send a vendor request: `raw IFACE CMD [HEX]`
     #[command(name = "raw", after_help = RAW_EXAMPLES)]
     Raw {
         /// USB interface: 0-3 = I2C channel, 4 = SPI, 5 = maintenance
-        #[arg(long, default_value_t = 4)]
+        #[arg(value_name = "IFACE")]
         interface: u32,
         /// Vendor command, 0..255
-        #[arg(long)]
+        #[arg(value_name = "CMD")]
         command: String,
         /// Hex request payload, at most 512 bytes
-        #[arg(long)]
+        #[arg(value_name = "HEX")]
         payload: Option<String>,
     },
 
-    /// Repeat a read-only command and show each change in what it returns; Ctrl+C stops it
+    /// Repeat a read-only command
     #[command(name = "watch", after_help = WATCH_EXAMPLES)]
     Watch {
         /// Time between two samples; typed after the command, it is read there as well
@@ -643,18 +648,16 @@ fn hex(s: &str) -> CmdResult<Vec<u8>> {
 }
 
 fn config_rows(ctx: &Ctx, config_path: Option<&Path>) -> Vec<util::Row> {
+    #[cfg(debug_assertions)]
+    eprintln!(
+        "[debug] config_rows: channel={} mode={} bus_hz={} result=start",
+        ctx.channel, ctx.mode, ctx.bus_hz
+    );
     let serial = ctx
         .serial
         .as_deref()
         .map_or_else(|| "auto (first adapter)".to_string(), ui::serial_hint);
-    let mode = match ctx.mode {
-        0 => "0 (100 kHz)",
-        1 => "1 (400 kHz)",
-        2 => "2 (1 MHz)",
-        3 => "3 (custom)",
-        _ => "unknown",
-    };
-    vec![
+    let rows = vec![
         (
             "Config file",
             config_path.map_or_else(
@@ -667,13 +670,24 @@ fn config_rows(ctx: &Ctx, config_path: Option<&Path>) -> Vec<util::Row> {
             ctx.profile.as_deref().unwrap_or("(none)").to_string(),
         ),
         ("Adapter", serial),
-        ("I2C channel", ctx.channel.to_string()),
-        ("I2C mode", mode.to_string()),
-        ("Bus rate (mode 3 only)", format!("{} Hz", ctx.bus_hz)),
-    ]
+        (
+            "I2C",
+            format!(
+                "channel={} rate={}{}",
+                ctx.channel,
+                crate::shell::rate_label(ctx.mode, ctx.bus_hz),
+                // The session's device, when one is chosen.
+                ctx.addr
+                    .map_or_else(String::new, |addr| format!(" addr=0x{addr:02X}"))
+            ),
+        ),
+    ];
+    #[cfg(debug_assertions)]
+    eprintln!("[debug] config_rows: rows={} result=ok", rows.len());
+    rows
 }
 
-/// The channel a command acts on: its own `--channel`, else the session's.
+/// The channel a command acts on: its own `--ch`, else the session's.
 fn channel_of(channel: Option<u32>, ctx: &Ctx) -> CmdResult<u32> {
     let channel = channel.unwrap_or(ctx.channel);
     if channel > 3 {
@@ -682,32 +696,256 @@ fn channel_of(channel: Option<u32>, ctx: &Ctx) -> CmdResult<u32> {
     Ok(channel)
 }
 
-/// The address a master command talks to: its own `--address`, else the
+/// The address a master command talks to: its own `--addr`, else the
 /// session's `addr`.
 fn addr_of(address: Option<&str>, ctx: &Ctx) -> CmdResult<u64> {
     match address {
-        Some(address) => int(address),
+        Some(address) => {
+            let value = int(address)?;
+            // `42` is 0x2A: datasheets give I2C addresses in hex.
+            if let Some(hint) = util::decimal_address_hint(address, value) {
+                #[cfg(debug_assertions)]
+                eprintln!(
+                    "[debug] addr_of: typed={address} value=0x{value:02X} result=decimal-hinted"
+                );
+                ui::hint(&hint);
+            }
+            Ok(value)
+        }
         None => ctx.addr.ok_or_else(|| {
+            #[cfg(debug_assertions)]
+            eprintln!("[debug] addr_of: explicit=false configured=false result=missing-address");
             bad_arg(
-                "--address is required (in the interactive shell, `addr 0x45` sets a default)"
-                    .into(),
+                "no device address is set; pass `--addr ADDRESS` (in the shell, run `scan`; if several answer, choose with `addr ADDRESS`)".into(),
             )
         }),
     }
 }
 
-/// Rate of one I2C command: `--rate` names it, `--mode` and `--bus-hz`
-/// give it directly, else the session's.
-fn rate_args(
-    rate: Option<String>,
-    mode: Option<u8>,
-    bus_hz: Option<u32>,
-    ctx: &Ctx,
-) -> CmdResult<(u8, u32)> {
+/// Rate of one I2C command: its `--rate`, else the session's.
+fn rate_args(rate: Option<String>, ctx: &Ctx) -> CmdResult<(u8, u32)> {
     if let Some(rate) = rate {
-        return util::parse_rate(&rate).map_err(bad_arg);
+        let result = util::parse_rate(&rate).map_err(bad_arg)?;
+        #[cfg(debug_assertions)]
+        eprintln!("[debug] rate_args: rate={rate} parsed={result:?} result=ok");
+        return Ok(result);
     }
-    Ok((mode.unwrap_or(ctx.mode), bus_hz.unwrap_or(ctx.bus_hz)))
+    #[cfg(debug_assertions)]
+    eprintln!(
+        "[debug] rate_args: source=session mode={} bus_hz={} result=ok",
+        ctx.mode, ctx.bus_hz
+    );
+    Ok((ctx.mode, ctx.bus_hz))
+}
+
+fn effective_rate_hz(mode: u8, bus_hz: u32) -> u32 {
+    match mode {
+        0 => 100_000,
+        1 => 400_000,
+        2 => 1_000_000,
+        _ => bus_hz,
+    }
+}
+
+fn map_access(ctx: &Ctx, channel: u32, address: u64) -> Option<&regmap::RegMap> {
+    let active = ctx.active_regmap.as_ref()?;
+    (active.master_channel == channel
+        && active.serial == ctx.serial
+        && u64::from(active.map.slave.address) == address)
+        .then_some(&active.map)
+}
+
+fn check_map_access(
+    ctx: &Ctx,
+    target: (u32, u64),
+    reg: u64,
+    len: usize,
+    write: bool,
+    reg16: bool,
+    rate: (u8, u32),
+) -> CmdResult<()> {
+    let (channel, address) = target;
+    let (mode, bus_hz) = rate;
+    let Some(map) = map_access(ctx, channel, address) else {
+        #[cfg(debug_assertions)]
+        eprintln!(
+            "[debug] check_map_access: channel={channel} address=0x{address:X} reg=0x{reg:X} len={len} write={write} map=none result=ok"
+        );
+        return Ok(());
+    };
+    if reg16 {
+        #[cfg(debug_assertions)]
+        eprintln!("[debug] check_map_access: reg16=true result=error");
+        return Err(bad_arg(
+            "this loaded map uses 8-bit register addresses".into(),
+        ));
+    }
+    let effective_hz = effective_rate_hz(mode, bus_hz);
+    if effective_hz > map.slave.max_rate_hz {
+        #[cfg(debug_assertions)]
+        eprintln!(
+            "[debug] check_map_access: bus_hz={effective_hz} max_rate_hz={} result=error",
+            map.slave.max_rate_hz
+        );
+        return Err(bad_arg(format!(
+            "bus rate {effective_hz} Hz exceeds map maximum {} Hz",
+            map.slave.max_rate_hz
+        )));
+    }
+    let result = map.check_access(reg, len, write);
+    #[cfg(debug_assertions)]
+    eprintln!(
+        "[debug] check_map_access: channel={channel} address=0x{address:X} reg=0x{reg:X} len={len} write={write} result={}",
+        if result.is_ok() { "ok" } else { "error" }
+    );
+    result.map_err(bad_arg)
+}
+
+fn partial_map_load(channel: u32, code: i32) -> i32 {
+    #[cfg(debug_assertions)]
+    eprintln!("[debug] partial_map_load: channel={channel} result=error code={code}");
+    ui::hint(&format!(
+        "channel {channel} may have changed; check `info --iic {channel}`, then retry `map FILE` or run `reset --ch {channel}`"
+    ));
+    code
+}
+
+fn load_regmap(map: &regmap::RegMap, ctx: &Ctx) -> CmdResult<()> {
+    let master_channel = ctx.channel;
+    let slave_channel = map.slave.channel;
+    if master_channel == slave_channel {
+        return Err(bad_arg(format!(
+            "map slave channel {slave_channel} is also the active master channel; switch with `ch` first"
+        )));
+    }
+    let (mode, bus_hz) = rate_args(None, ctx)?;
+    let effective_hz = effective_rate_hz(mode, bus_hz);
+    if effective_hz > map.slave.max_rate_hz {
+        return Err(bad_arg(format!(
+            "session rate {effective_hz} Hz exceeds map maximum {} Hz; lower it with `rate`",
+            map.slave.max_rate_hz
+        )));
+    }
+    let (slave_rate_mode, slave_bus_hz) =
+        util::parse_rate(&map.slave.max_rate_hz.to_string()).map_err(bad_arg)?;
+    let address = u64::from(map.slave.address);
+    check_i2c_args(master_channel, address, bus_hz, mode, false)?;
+    let d = open_device(ctx)?;
+    ensure_master(&d, master_channel, "map")?;
+    dev(d.set_usb_timeout(usb_timeout_ms(1000)), "USB timeout")?;
+    let slave_mode = 2;
+    dev(
+        d.i2c_configure(
+            slave_channel,
+            &I2cConfig {
+                role: 1,
+                mode: slave_rate_mode,
+                bus_hz: if slave_rate_mode == 3 {
+                    slave_bus_hz
+                } else {
+                    100_000
+                },
+                slave_addr: map.slave.address,
+                timeout_ms: 1000,
+                slave_mode,
+                reg_addr_16bit: 0,
+                ..Default::default()
+            },
+        ),
+        "register map configure",
+    )
+    .map_err(|code| partial_map_load(slave_channel, code))?;
+    #[cfg(debug_assertions)]
+    eprintln!(
+        "[debug] load_regmap: master={master_channel} slave={slave_channel} address=0x{address:02X} master_rate={effective_hz} slave_max_rate={slave_bus_hz} result=configured"
+    );
+    let mut status = Vec::new();
+    for _ in 0..20 {
+        status = dev(d.status(slave_channel), "status")
+            .map_err(|code| partial_map_load(slave_channel, code))?;
+        if slave_is(&status, map.slave.address, slave_mode, Some(8))
+            && slave_speed_is(&status, slave_rate_mode, 1000, slave_bus_hz)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if !slave_is(&status, map.slave.address, slave_mode, Some(8))
+        || !slave_speed_is(&status, slave_rate_mode, 1000, slave_bus_hz)
+    {
+        ui::error(&format!(
+            "channel {slave_channel} did not enter register mode at address 0x{address:02X}"
+        ));
+        return Err(partial_map_load(slave_channel, 1));
+    }
+    dev(
+        d.i2c_configure(
+            master_channel,
+            &master_cfg(address, bus_hz, mode, 1000, false),
+        ),
+        "master configure",
+    )
+    .map_err(|code| partial_map_load(slave_channel, code))?;
+    debug_assert_eq!(map.image.len(), 256);
+    let mut tx = Vec::with_capacity(257);
+    tx.push(0);
+    tx.extend_from_slice(&map.image);
+    let result = d.i2c_transfer(master_channel, address as u32, &tx, 0, false);
+    #[cfg(debug_assertions)]
+    eprintln!(
+        "[debug] load_regmap: master={master_channel} slave={slave_channel} initialized_bytes={} result={}",
+        map.image.len(),
+        if result.is_ok() { "ok" } else { "error" }
+    );
+    dev(result, "register map initialize").map_err(|code| partial_map_load(slave_channel, code))?;
+    let (readback, _) = dev(
+        d.i2c_transfer(master_channel, address as u32, &[0], 256, false),
+        "register map verify",
+    )
+    .map_err(|code| partial_map_load(slave_channel, code))?;
+    if readback != map.image {
+        let index = readback
+            .iter()
+            .zip(&map.image)
+            .position(|(actual, expected)| actual != expected)
+            .unwrap_or(readback.len().min(map.image.len()));
+        let expected = map
+            .image
+            .get(index)
+            .map_or_else(|| "end".to_string(), |byte| format!("0x{byte:02X}"));
+        let actual = readback
+            .get(index)
+            .map_or_else(|| "missing".to_string(), |byte| format!("0x{byte:02X}"));
+        #[cfg(debug_assertions)]
+        eprintln!(
+            "[debug] load_regmap: verify address=0x{index:02X} expected={expected} actual={actual} result=error"
+        );
+        ui::error(&format!(
+            "register map differs at 0x{index:02X}: expected {expected}, got {actual}"
+        ));
+        return Err(partial_map_load(slave_channel, 1));
+    }
+    #[cfg(debug_assertions)]
+    eprintln!(
+        "[debug] load_regmap: verify bytes={} result=ok",
+        readback.len()
+    );
+    if ui::capturing() {
+        ui::result_json(&[
+            ("map", json!(map.path.display().to_string())),
+            ("address", json!(format!("0x{address:02X}"))),
+            ("slave_channel", json!(slave_channel)),
+            ("initialized_bytes", json!(map.image.len())),
+            ("verified_bytes", json!(readback.len())),
+        ]);
+    } else {
+        ui::result_line(&format!(
+            "loaded {}  ch{slave_channel} @0x{address:02X}  {} bytes verified",
+            map.path.display(),
+            readback.len()
+        ));
+    }
+    Ok(())
 }
 
 /// The USB request deadline for a command whose `--timeout` is `ms`: the
@@ -761,7 +999,7 @@ fn ensure_master(d: &Device, channel: u32, command: &str) -> CmdResult<()> {
             "channel {channel} is configured as an I2C slave (addr 0x{addr:02X}); `{command}` needs it as a master"
         ));
         ui::hint(&format!(
-                "free it with `recover --channel {channel} --action reset`, or use --channel to pick another channel"
+            "free it with `reset --ch {channel}`, or use --ch to pick another channel"
         ));
         return Err(1);
     }
@@ -923,6 +1161,38 @@ fn status_block(title: &str, raw: &[u8]) -> bool {
     }
 }
 
+fn info_status(d: &Device, channel: u32, include_vcc: bool, ok: &mut bool) {
+    #[cfg(debug_assertions)]
+    eprintln!("[debug] info_status: channel={channel} include_vcc={include_vcc} result=start");
+    match d.status(channel) {
+        Ok(status) => *ok &= status_block(&format!("I2C channel {channel} status"), &status),
+        Err(error) => {
+            *ok = false;
+            ui::problem(&format!(
+                "I2C channel {channel} status: unavailable ({error})"
+            ));
+        }
+    }
+    if include_vcc {
+        match d
+            .request(channel, 0x1F, &[])
+            .map_err(|error| error.to_string())
+            .and_then(|raw| util::vcc_rows(&raw))
+        {
+            Ok(rows) => {
+                ui::line("");
+                ui::block(Some("VCC"), &rows);
+            }
+            Err(message) => {
+                *ok = false;
+                ui::problem(&format!("VCC: {message}"));
+            }
+        }
+    }
+    #[cfg(debug_assertions)]
+    eprintln!("[debug] info_status: channel={channel} include_vcc={include_vcc} result={ok}");
+}
+
 /// `<hex_key>=... <size_key>=...`, plus an xxd-style dump from four bytes,
 /// so each byte can be matched to its register.
 fn print_data(hex_key: &str, size_key: &str, data: &[u8], base: u32) {
@@ -936,14 +1206,20 @@ fn print_data(hex_key: &str, size_key: &str, data: &[u8], base: u32) {
 }
 
 /// What the last scan found, for the shell to offer after `addr` and
-/// `--address`.
+/// `--addr`.
 static LAST_SCAN: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
-/// The addresses of the last scan, as `0x42`.
-pub fn last_scan_addresses() -> Vec<String> {
+/// The addresses of the last scan.
+pub fn last_scan() -> Vec<u8> {
     LAST_SCAN
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+/// The addresses of the last scan, as `0x42`.
+pub fn last_scan_addresses() -> Vec<String> {
+    last_scan()
         .iter()
         .map(|address| format!("0x{address:02X}"))
         .collect()
@@ -1038,8 +1314,18 @@ pub fn run(cmd: Commands, ctx: &Ctx) -> CmdResult<()> {
         }
 
         Commands::Info { channel, verbose } => {
+            let focused = channel.is_some();
             let channel = channel_of(channel, ctx)?;
             let d = open_device(ctx)?;
+            if focused {
+                #[cfg(debug_assertions)]
+                eprintln!("[debug] run::info: channel={channel} focused=true result=start");
+                let mut ok = true;
+                info_status(&d, channel, false, &mut ok);
+                #[cfg(debug_assertions)]
+                eprintln!("[debug] run::info: channel={channel} focused=true result={ok}");
+                return if ok { Ok(()) } else { Err(1) };
+            }
             let identity = d.info(4);
             let version = d.version(4);
             // x.y.z of the protocol bytes; None when the query failed.
@@ -1089,6 +1375,7 @@ pub fn run(cmd: Commands, ctx: &Ctx) -> CmdResult<()> {
                 adapter.insert(3, protocol_row);
                 ui::line("");
                 ui::block(Some("Adapter"), &adapter);
+                ui::line("");
                 match d.runtime(4) {
                     Ok(raw) if raw.len() % 4 == 0 => {
                         let counters: Vec<u32> = raw
@@ -1151,26 +1438,8 @@ pub fn run(cmd: Commands, ctx: &Ctx) -> CmdResult<()> {
                     ]
                     .concat(),
                 );
-                match d.status(channel) {
-                    Ok(status) => {
-                        ui::line("");
-                        ok &= status_block(&format!("I2C channel {channel} status"), &status);
-                    }
-                    Err(e) => {
-                        ok = false;
-                        ui::problem(&format!("I2C channel {channel} status: unavailable ({e})"));
-                    }
-                }
-                match face(d.request(channel, 0x1F, &[]), util::vcc_rows) {
-                    Ok(rows) => {
-                        ui::line("");
-                        ui::block(Some("VCC"), &rows);
-                    }
-                    Err(message) => {
-                        ok = false;
-                        ui::problem(&format!("VCC: {message}"));
-                    }
-                }
+                ui::line("");
+                info_status(&d, channel, true, &mut ok);
                 if !ok {
                     return Err(1);
                 }
@@ -1228,14 +1497,12 @@ pub fn run(cmd: Commands, ctx: &Ctx) -> CmdResult<()> {
             tx,
             rx,
             rate,
-            mode,
-            bus_hz,
             timeout,
             addr10,
             vcc_mon,
         } => {
             let channel = channel.unwrap_or(ctx.channel);
-            let (mode, bus_hz) = rate_args(rate, mode, bus_hz, ctx)?;
+            let (mode, bus_hz) = rate_args(rate, ctx)?;
             let addr = addr_of(address.as_deref(), ctx)?;
             check_i2c_args(channel, addr, bus_hz, mode, addr10)?;
             let tx = match &tx {
@@ -1302,11 +1569,9 @@ pub fn run(cmd: Commands, ctx: &Ctx) -> CmdResult<()> {
             first,
             last,
             rate,
-            mode,
-            bus_hz,
         } => {
             let channel = channel.unwrap_or(ctx.channel);
-            let (mode, bus_hz) = rate_args(rate, mode, bus_hz, ctx)?;
+            let (mode, bus_hz) = rate_args(rate, ctx)?;
             let (first, last) = (int(&first)?, int(&last)?);
             if !(0x08..=0x77).contains(&first) || !(0x08..=0x77).contains(&last) || first > last {
                 return Err(bad_arg(format!(
@@ -1367,9 +1632,14 @@ pub fn run(cmd: Commands, ctx: &Ctx) -> CmdResult<()> {
                     "no I2C device answered on channel {channel} at {} (0x{first:02X}..0x{last:02X}); check the wiring and the pull-ups",
                     util::speed(mode, bus_hz)
                 ));
-                ui::hint(
-                    "on a loopback fixture the other end of the wire must be a slave first: slave --channel N --action configure --addr 0x42",
+                ui::hint("for loopback, connect a slave channel and run `map FILE`");
+            } else if found.len() > 1 && ctx.addr.is_none() {
+                #[cfg(debug_assertions)]
+                eprintln!(
+                    "[debug] run::scan: found={} selected=false result=selection-hint",
+                    found.len()
                 );
+                ui::hint("multiple devices answered; choose with `addr ADDRESS` (shell Tab completes), or pass `--addr ADDRESS` to read/write");
             }
         }
 
@@ -1381,12 +1651,10 @@ pub fn run(cmd: Commands, ctx: &Ctx) -> CmdResult<()> {
             size,
             reg16,
             rate,
-            mode,
-            bus_hz,
             timeout,
         } => {
             let channel = channel.unwrap_or(ctx.channel);
-            let (mode, bus_hz) = rate_args(rate, mode, bus_hz, ctx)?;
+            let (mode, bus_hz) = rate_args(rate, ctx)?;
             let addr = addr_of(address.as_deref(), ctx)?;
             let reg = int(&reg)?;
             let ptr = pointer(reg, reg16)?;
@@ -1394,6 +1662,15 @@ pub fn run(cmd: Commands, ctx: &Ctx) -> CmdResult<()> {
             if !(1..=512).contains(&size) {
                 return Err(bad_arg(format!("size must be 1..512, got {size}")));
             }
+            check_map_access(
+                ctx,
+                (channel, addr),
+                reg,
+                size as usize,
+                false,
+                reg16,
+                (mode, bus_hz),
+            )?;
             let d = open_device(ctx)?;
             dev(
                 d.set_usb_timeout(usb_timeout_ms(u32::from(timeout))),
@@ -1419,19 +1696,28 @@ pub fn run(cmd: Commands, ctx: &Ctx) -> CmdResult<()> {
             data,
             reg16,
             rate,
-            mode,
-            bus_hz,
             timeout,
         } => {
             let channel = channel.unwrap_or(ctx.channel);
-            let (mode, bus_hz) = rate_args(rate, mode, bus_hz, ctx)?;
+            let (mode, bus_hz) = rate_args(rate, ctx)?;
             let addr = addr_of(address.as_deref(), ctx)?;
-            let ptr = pointer(int(&reg)?, reg16)?;
-            let payload = hex(&data)?;
+            let reg = int(&reg)?;
+            let ptr = pointer(reg, reg16)?;
+            // Joined with spaces: each byte may carry its own `0x`.
+            let payload = hex(&data.join(" "))?;
             if payload.is_empty() {
-                return Err(bad_arg("--data is required for `write`".into()));
+                return Err(bad_arg("`write` needs at least one data byte".into()));
             }
             check_i2c_args(channel, addr, bus_hz, mode, addr10)?;
+            check_map_access(
+                ctx,
+                (channel, addr),
+                reg,
+                payload.len(),
+                true,
+                reg16,
+                (mode, bus_hz),
+            )?;
             if ptr.len() + payload.len() > 504 {
                 return Err(bad_arg(format!(
                     "pointer ({} B) + data ({} B) exceeds the 504-byte tx cap",
@@ -1452,74 +1738,152 @@ pub fn run(cmd: Commands, ctx: &Ctx) -> CmdResult<()> {
                 d.i2c_configure(channel, &master_cfg(addr, bus_hz, mode, timeout, addr10)),
                 "configure",
             )?;
-            dev(
-                d.i2c_transfer(channel, addr as u32, &tx, 0, false),
-                "register write",
-            )?;
+            let result = d.i2c_transfer(channel, addr as u32, &tx, 0, false);
+            #[cfg(debug_assertions)]
+            eprintln!(
+                "[debug] run::write: channel={channel} address=0x{addr:X} register=0x{} bytes={} result={}",
+                reg,
+                payload.len(),
+                if result.is_ok() { "ok" } else { "error" }
+            );
+            dev(result, "register write")?;
             ui::result_json(&[("written_bytes", json!(payload.len()))]);
+        }
+
+        Commands::Map { file } => {
+            #[cfg(debug_assertions)]
+            eprintln!("[debug] run::map: file={} result=start", file.display());
+            let map = match ctx.pending_regmap.as_ref() {
+                Some(map) if map.path == file => map.clone(),
+                _ => regmap::RegMap::load(&file).map_err(bad_arg)?,
+            };
+            let result = load_regmap(&map, ctx);
+            #[cfg(debug_assertions)]
+            eprintln!(
+                "[debug] run::map: file={} result={}",
+                file.display(),
+                if result.is_ok() { "ok" } else { "error" }
+            );
+            result?;
         }
 
         Commands::Slave {
             channel,
             action,
-            addr,
             slave_mode,
-            size,
-            data,
+            value,
             reg16,
             data16,
             big_endian,
             rate,
-            mode,
-            bus_hz,
             timeout,
         } => {
-            let channel = channel_of(channel, ctx)?;
-            let speed_given = rate.is_some() || mode.is_some() || bus_hz.is_some();
-            let (mode, bus_hz) = rate_args(rate, mode, bus_hz, ctx)?;
+            let channel_given = channel.is_some();
+            let mut channel = channel_of(channel, ctx)?;
+            let speed_given = rate.is_some();
+            let (mode, bus_hz) = rate_args(rate, ctx)?;
             // Mailbox FIFO commands need mailbox logic. Left out, they mean
             // it; said to be register mode, that is a mistake.
             let slave_mode = match (action, slave_mode) {
-                (SlaveAction::Push | SlaveAction::Pop, Some(2)) => return Err(bad_arg(
-                    "push/pop need mailbox mode, not register mode (--slave-mode register or 2)"
-                        .into(),
-                )),
+                (SlaveAction::Push | SlaveAction::Pop, Some(2)) => {
+                    return Err(bad_arg(
+                        "push/pop need mailbox mode, not register mode (--logic register or 2)"
+                            .into(),
+                    ))
+                }
                 (SlaveAction::Push | SlaveAction::Pop, None | Some(0)) => Some(1),
                 (_, given) => given,
             };
-            let slave_addr = match &addr {
-                Some(addr) => Some(int(addr)?),
-                None => None,
-            };
-            let payload = match &data {
-                Some(s) => hex(s)?,
-                None => Vec::new(),
-            };
-            match action {
-                SlaveAction::Write | SlaveAction::Push => {
+            let (slave_addr, payload, size) = match (action, value.as_deref()) {
+                (SlaveAction::Configure, Some(address)) => (Some(int(address)?), Vec::new(), 1),
+                (SlaveAction::Configure, None) => (None, Vec::new(), 1),
+                (SlaveAction::Write | SlaveAction::Push, Some(data)) => {
+                    let payload = hex(data)?;
                     if payload.is_empty() || payload.len() > 256 {
                         return Err(bad_arg(format!(
-                            "write/push need 1..256 bytes of --data, got {}",
+                            "write/push need 1..256 data bytes, got {}",
                             payload.len()
                         )));
                     }
+                    (None, payload, 1)
                 }
-                SlaveAction::Read | SlaveAction::Pop => {
+                (SlaveAction::Write | SlaveAction::Push, None) => {
+                    return Err(bad_arg("write/push need DATA (hex bytes)".into()))
+                }
+                (SlaveAction::Read | SlaveAction::Pop, Some(value)) => {
+                    let size = util::parse_count(value).map_err(|_| {
+                        bad_arg(format!("size must be a number from 1 to 512, got {value}"))
+                    })?;
                     if !(1..=512).contains(&size) {
                         return Err(bad_arg(format!("size must be 1..512, got {size}")));
                     }
+                    (None, Vec::new(), size)
                 }
-                SlaveAction::Configure => {}
-            }
+                (SlaveAction::Read | SlaveAction::Pop, None) => (None, Vec::new(), 1),
+            };
+            #[cfg(debug_assertions)]
+            eprintln!(
+                "[debug] run::slave: action={action:?} operand_len={} payload_bytes={} size={size} result=validated",
+                value.as_deref().map_or(0, str::len),
+                payload.len()
+            );
             let d = open_device(ctx)?;
+            let mut live = dev(d.status(channel), "status")?;
+            // Without --ch, and the session channel a master, the channel
+            // meant is the adapter's one slave channel when there is exactly
+            // one: a forgotten --ch then goes to the slave all the same.
+            // `configure ADDRESS` makes a slave of the session channel itself,
+            // so it does not look elsewhere.
+            let makes_slave_here = action == SlaveAction::Configure && slave_addr.is_some();
+            if !channel_given && !makes_slave_here && !util::channel_is_slave(&live) {
+                let mut slaves = Vec::new();
+                for other in 0..4 {
+                    if other == channel {
+                        continue;
+                    }
+                    let status = dev(d.status(other), "status")?;
+                    if util::channel_is_slave(&status) {
+                        slaves.push((other, u16::from_le_bytes([status[8], status[9]])));
+                    }
+                }
+                match slaves.as_slice() {
+                    [(only, _)] => {
+                        #[cfg(debug_assertions)]
+                        eprintln!(
+                            "[debug] run::slave: session channel {channel} is a master result=using channel {only}, the one slave"
+                        );
+                        channel = *only;
+                        live = dev(d.status(channel), "status")?;
+                        ui::note(&format!(
+                            "on channel {channel}, the one slave channel on this adapter"
+                        ));
+                    }
+                    _ if !slaves.is_empty() => {
+                        let list = slaves
+                            .iter()
+                            .map(|(channel, address)| format!("{channel} (addr 0x{address:02X})"))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        #[cfg(debug_assertions)]
+                        eprintln!(
+                            "[debug] run::slave: session channel {channel} is a master, slaves={list} result=refused-ambiguous"
+                        );
+                        ui::error(&format!(
+                            "channel {channel} is a master, and the slave channels are {list}"
+                        ));
+                        ui::hint("name the one you mean with --ch");
+                        return Err(2);
+                    }
+                    _ => {}
+                }
+            }
             // Firmware keeps channel config across USB sessions while powered.
             // A slave already on the channel keeps whatever the request
             // leaves out (address, logic mode, rate, ...): a plain
-            // `slave --action write` must not move it to the defaults.
+            // `slave write` must not move it to the defaults.
             // `configure` applies the request on top of that. The data
             // width flags are not reported by GET_STATUS, so a request for
             // them reconfigures.
-            let live = dev(d.status(channel), "status")?;
             if live.len() < 32 {
                 ui::error(&format!(
                     "channel {channel} returned a short status reply ({} bytes)",
@@ -1530,13 +1894,43 @@ pub fn run(cmd: Commands, ctx: &Ctx) -> CmdResult<()> {
             let u16_at = |i: usize| u16::from_le_bytes([live[i], live[i + 1]]);
             let u32_at =
                 |i: usize| u32::from_le_bytes([live[i], live[i + 1], live[i + 2], live[i + 3]]);
-            let live_slave = live[0] == 1 && live[3] != 0;
+            let live_slave = util::channel_is_slave(&live);
+            // Only `configure` and `map` make a slave. A data action on a
+            // master channel used to set the channel up at a default
+            // address, which turned the working master into a slave over a
+            // forgotten --ch.
+            if !live_slave && action != SlaveAction::Configure {
+                let action_name = action
+                    .to_possible_value()
+                    .map_or_else(String::new, |value| value.get_name().to_string());
+                #[cfg(debug_assertions)]
+                eprintln!(
+                    "[debug] run::slave: channel={channel} action={action:?} result=refused-master-channel"
+                );
+                ui::error(&format!(
+                    "channel {channel} is a master; `slave {action_name}` works on a slave channel"
+                ));
+                ui::hint(&format!(
+                    "name the slave channel with --ch, or make this one a slave with `slave configure ADDRESS --ch {channel}`"
+                ));
+                return Err(2);
+            }
+            let slave_addr = match slave_addr {
+                Some(address) => address,
+                None if live_slave => u64::from(u16_at(8)),
+                None => {
+                    #[cfg(debug_assertions)]
+                    eprintln!("[debug] run::slave: channel={channel} result=refused-no-address");
+                    return Err(bad_arg(format!(
+                        "channel {channel} is a master; `slave configure` needs the address it answers to: slave configure ADDRESS"
+                    )));
+                }
+            };
             let timeout_given = timeout.is_some();
-            let slave_addr = slave_addr.unwrap_or(if live_slave {
-                u64::from(u16_at(8))
-            } else {
-                0x30
-            });
+            // What the request leaves out comes from the channel when it
+            // already is a slave (so `configure --rate 100k` only changes the
+            // rate), and from the defaults otherwise: a master's status says
+            // nothing about the slave it is about to become.
             let slave_mode = slave_mode.unwrap_or(if live_slave { live[20] } else { 0 });
             let timeout = timeout.unwrap_or(if live_slave { u16_at(10) } else { 1000 });
             let (mode, bus_hz) = match (live_slave, speed_given) {
@@ -1556,8 +1950,7 @@ pub fn run(cmd: Commands, ctx: &Ctx) -> CmdResult<()> {
                 || (slave_mode == 2 && reg16 && live[21] != reg_width.unwrap_or(8))
                 || (speed_given && !slave_speed_is(&live, mode, timeout, bus_hz))
                 || (timeout_given && u16_at(10) != timeout);
-            let reconfigure =
-                action == SlaveAction::Configure || !live_slave || data16 || big_endian || differs;
+            let reconfigure = action == SlaveAction::Configure || data16 || big_endian || differs;
             if reconfigure {
                 dev(
                     d.i2c_configure(
@@ -1607,7 +2000,7 @@ pub fn run(cmd: Commands, ctx: &Ctx) -> CmdResult<()> {
                     print_data("data_hex", "size", &data, 0);
                     if data.is_empty() {
                         ui::hint(
-                            "nothing pending; what a master wrote lands here (a scan or a master read drops it), and a master reads what `--action write` loads",
+                            "nothing pending; what a master wrote lands here (a scan or a master read drops it), and a master reads what `slave write` loads",
                         );
                     }
                 }
@@ -1641,20 +2034,26 @@ pub fn run(cmd: Commands, ctx: &Ctx) -> CmdResult<()> {
             }
         }
 
-        Commands::I2cControl { channel, action } => {
-            let channel = channel.unwrap_or(ctx.channel);
-            let reset = action == I2cControlAction::Reset;
-            if channel > 3 {
-                return Err(bad_arg(format!("channel must be 0..3, got {channel}")));
-            }
+        Commands::I2cReset { channel } => {
+            let channel = channel_of(channel, ctx)?;
+            #[cfg(debug_assertions)]
+            eprintln!("[debug] run::i2c_reset: channel={channel} result=start");
             let d = open_device(ctx)?;
-            if reset {
-                dev(d.i2c_reset(channel), "reset")?;
-                ui::result_line(&format!("ch{channel} reset"));
-            } else {
-                dev(d.i2c_abort(channel), "abort")?;
-                ui::result_line(&format!("ch{channel} aborted"));
-            }
+            dev(d.i2c_reset(channel), "reset")?;
+            ui::result_line(&format!("ch{channel} reset"));
+            #[cfg(debug_assertions)]
+            eprintln!("[debug] run::i2c_reset: channel={channel} result=reset");
+        }
+
+        Commands::I2cAbort { channel } => {
+            let channel = channel_of(channel, ctx)?;
+            #[cfg(debug_assertions)]
+            eprintln!("[debug] run::i2c_abort: channel={channel} result=start");
+            let d = open_device(ctx)?;
+            dev(d.i2c_abort(channel), "abort")?;
+            ui::result_line(&format!("ch{channel} aborted"));
+            #[cfg(debug_assertions)]
+            eprintln!("[debug] run::i2c_abort: channel={channel} result=aborted");
         }
 
         Commands::Spi {
@@ -1803,6 +2202,11 @@ pub fn run(cmd: Commands, ctx: &Ctx) -> CmdResult<()> {
                     payload.len()
                 )));
             }
+            #[cfg(debug_assertions)]
+            eprintln!(
+                "[debug] run::raw: interface={interface} command=0x{cmd:02X} payload_bytes={} result=validated",
+                payload.len()
+            );
             let d = open_device(ctx)?;
             let reply = dev(d.request(interface, cmd as u8, &payload), "raw request")?;
             print_data("reply_hex", "reply_bytes", &reply, 0);
@@ -1839,8 +2243,35 @@ pub fn run_reported(cmd: Commands, ctx: &Ctx, json: bool) -> i32 {
 }
 
 fn generate_completions(shell: Shell) {
+    print!("{}", completion_script(shell));
+}
+
+/// The completion script for `shell`, with the hidden subcommand's
+/// candidate lines stripped: clap_complete lists hidden subcommands, and
+/// `i2c` should only be offered to whoever types it. The per-command
+/// branches stay, so its own options complete as usual.
+fn completion_script(shell: Shell) -> String {
     let mut command = Cli::command();
-    clap_complete::generate(shell, &mut command, "si104", &mut std::io::stdout());
+    let mut script = Vec::new();
+    clap_complete::generate(shell, &mut command, "si104", &mut script);
+    let text = String::from_utf8(script).expect("completion scripts are UTF-8");
+    match shell {
+        Shell::Bash => text.replace(" i2c ", " "),
+        Shell::Zsh => strip_lines(&text, "'i2c:"),
+        Shell::Fish => strip_lines(&text, "-a \"i2c\""),
+        Shell::PowerShell => strip_lines(&text, "new('i2c',"),
+        Shell::Elvish => strip_lines(&text, "cand i2c "),
+        // The enum is non-exhaustive; a shell this version does not know
+        // gets the script as generated.
+        _ => text,
+    }
+}
+
+fn strip_lines(text: &str, marker: &str) -> String {
+    text.lines()
+        .filter(|line| !line.contains(marker))
+        .map(|line| format!("{line}\n"))
+        .collect()
 }
 
 /// Where the log of a run goes. A shell typed at a terminal gets a file of
@@ -1941,7 +2372,7 @@ fn argument_hint(command: Option<&str>, error: &clap::Error, shell: bool) -> Opt
     match (command, invalid) {
         // clap's tip names `--reg16`, which is not what was meant.
         (Some("slave"), "--reg") => Some(
-            "the slave command takes no register: `--reg` belongs to `read` and `write`, and a register-mode slave is `--slave-mode register`".to_string(),
+            "the slave command takes no register: put REG after `read` or `write`; a register-mode slave is `--logic register`".to_string(),
         ),
         _ => None,
     }
@@ -1949,47 +2380,79 @@ fn argument_hint(command: Option<&str>, error: &clap::Error, shell: bool) -> Opt
 
 /// Options that are read when the shell starts, refused inside a line of
 /// it and inside a `watch` line: the exit code once they are reported.
-fn session_only(cli: &Cli) -> Option<i32> {
+fn session_only(cli: &Cli, json_output: bool) -> Option<i32> {
     if let Some(profile) = cli.profile.as_deref() {
-        ui::error("--profile is only read when starting the shell");
-        ui::hint(&format!("switch this session with `profile {profile}`"));
+        ui::report_error(
+            "argument",
+            "--profile is only read when starting the shell",
+            2,
+            &[format!("switch this session with `profile {profile}`")],
+            json_output,
+        );
         return Some(2);
     }
     if cli.log || cli.no_log || cli.log_file.is_some() {
         // Refused, so that the log does not record it as done.
-        ui::error(
+        ui::report_error(
+            "argument",
             "logging is chosen when the shell starts: `si104 --no-log`, or `si104 --log-file FILE`",
+            2,
+            &[],
+            json_output,
         );
         return Some(2);
     }
     None
 }
 
-/// clap's own report of a line that does not parse, with one more line
-/// where its tip misleads. The exit code clap gives, 0 for help.
-fn clap_failure(error: clap::Error, command: Option<&str>, shell: bool) -> i32 {
+/// clap's own report of a line that does not parse. In the shell, without
+/// the Usage block and the `try '--help'` line, which speak for the
+/// one-shot CLI; the error line and any `tip:` stay.
+fn clap_failure(error: clap::Error, command: Option<&str>, shell: bool, json_output: bool) -> i32 {
     use clap::error::ErrorKind;
     // Asking for the help or the version is not a mistake, whatever clap's
     // exit path; anything else is.
-    if !matches!(
+    let exit_code = error.exit_code();
+    if matches!(
         error.kind(),
         ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
     ) {
-        // clap's first line already says "error: ", which the log adds.
-        let first = error.to_string();
+        let _ = error.print();
+        return exit_code;
+    }
+    // clap's first line already says "error: ", which the log adds.
+    let message = error.to_string();
+    let hints: Vec<String> = argument_hint(command, &error, shell).into_iter().collect();
+    #[cfg(debug_assertions)]
+    eprintln!(
+        "[debug] clap_failure: kind={:?} json={json_output} exit={exit_code}",
+        error.kind()
+    );
+    if json_output {
+        ui::report_error("usage", &message, exit_code, &hints, true);
+    } else {
         journal::error(
-            first
+            message
                 .lines()
                 .next()
                 .unwrap_or_default()
                 .trim_start_matches("error: "),
         );
+        if shell {
+            let relevant = message
+                .lines()
+                .take_while(|line| !line.starts_with("Usage:"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            eprintln!("{}", relevant.trim_end());
+        } else {
+            let _ = error.print();
+        }
+        for hint in &hints {
+            ui::hint(hint);
+        }
     }
-    let _ = error.print();
-    if let Some(hint) = argument_hint(command, &error, shell) {
-        ui::hint(&hint);
-    }
-    error.exit_code()
+    exit_code
 }
 
 fn main() {
@@ -1997,22 +2460,25 @@ fn main() {
     // Windows console nobody turns it on between two prompts.
     #[cfg(windows)]
     let _ = colored::control::set_virtual_terminal(true);
-    let cli = Cli::try_parse().unwrap_or_else(|e| {
-        // clap's own exit path, with one more line where its tip misleads.
-        let _ = e.print();
-        if let Some(hint) = argument_hint(std::env::args().nth(1).as_deref(), &e, false) {
-            ui::hint(&hint);
-        }
-        exit(e.exit_code());
-    });
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let json_requested = args
+        .iter()
+        .any(|arg| arg == "--json" || arg.starts_with("--json="));
+    let command = args.first().map(String::as_str);
+    let cli = Cli::try_parse_from(std::iter::once("si104").chain(args.iter().map(String::as_str)))
+        .unwrap_or_else(|e| exit(clap_failure(e, command, false, json_requested)));
     if let Some(Commands::Completions { shell }) = cli.command.as_ref() {
         generate_completions(*shell);
         return;
     }
     // clap takes both; which one was meant is not for it to say.
     if cli.script.is_some() && cli.command.is_some() {
-        ui::error(
+        ui::report_error(
+            "usage",
             "`--script FILE` runs a file of shell lines and takes no command; put the command in the file",
+            2,
+            &[],
+            cli.json,
         );
         exit(2);
     }
@@ -2027,7 +2493,7 @@ fn main() {
     let (config, config_path) = match config::Config::load() {
         Ok(loaded) => loaded,
         Err(message) => {
-            ui::error(&message);
+            ui::report_error("configuration", &message, 2, &[], cli.json);
             exit(2);
         }
     };
@@ -2037,7 +2503,7 @@ fn main() {
     let settings = match config.resolve(profile_name.as_deref()) {
         Ok(settings) => settings,
         Err(message) => {
-            ui::error(&message);
+            ui::report_error("configuration", &message, 2, &[], cli.json);
             exit(2);
         }
     };
@@ -2048,9 +2514,12 @@ fn main() {
         channel: settings.channel,
         mode: settings.mode,
         bus_hz: settings.bus_hz,
-        addr: None,
+        // The device the configuration names, if any.
+        addr: settings.address.map(u64::from),
         role: None,
         json: cli.json,
+        active_regmap: None,
+        pending_regmap: None,
     };
     start_journal(&cli, &ctx, typed);
     let code = match cli.command {
@@ -2066,7 +2535,7 @@ fn main() {
         }
         None => match cli.script {
             // No line editor: nothing is typed at a script.
-            Some(path) => script::run(&path.display().to_string(), &mut ctx, &config),
+            Some(path) => script::run(&path.display().to_string(), &mut ctx, &config, cli.json),
             None => shell::repl(ctx, config, !cli.no_log && typed),
         },
     };
@@ -2076,41 +2545,120 @@ fn main() {
 #[cfg(test)]
 mod cli_tests {
     use super::{
-        argument_hint, check_i2c_args, command_line, config_rows, log_scope, master_cfg, run,
-        usb_timeout_ms, Cli, Commands, Ctx,
+        argument_hint, check_i2c_args, check_map_access, command_line, completion_script,
+        config_rows, log_scope, master_cfg, partial_map_load, regmap, run, usb_timeout_ms, Cli,
+        Commands, Ctx,
     };
     use clap::{CommandFactory, Parser};
     use std::path::Path;
+
+    #[test]
+    fn mapped_access_checks_the_pinned_adapter_and_rate() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/slave-register.toml");
+        let map = regmap::RegMap::load(&path).unwrap();
+        let mut ctx = Ctx {
+            serial: Some("SI104TEST".into()),
+            active_regmap: Some(regmap::ActiveRegMap {
+                map,
+                master_channel: 0,
+                serial: Some("SI104TEST".into()),
+            }),
+            ..Ctx::default()
+        };
+        let (ro, _) = crate::ui::capture(|| {
+            check_map_access(&ctx, (0, 0x42), 0x10, 1, true, false, (0, 100_000))
+        });
+        assert_eq!(ro, Err(2));
+        let (fast, _) = crate::ui::capture(|| {
+            check_map_access(&ctx, (0, 0x42), 0, 1, false, false, (1, 100_000))
+        });
+        assert_eq!(fast, Err(2));
+        ctx.serial = Some("OTHER".into());
+        assert!(check_map_access(&ctx, (0, 0x42), 0x10, 1, true, false, (0, 100_000)).is_ok());
+    }
+
+    #[test]
+    fn partial_map_load_names_the_recovery_steps() {
+        let (code, captured) = crate::ui::capture(|| partial_map_load(2, 1));
+        assert_eq!(code, 1);
+        assert!(captured.hints[0].contains("info --iic 2"));
+        assert!(captured.hints[0].contains("reset --ch 2"));
+    }
 
     #[test]
     fn the_logged_command_line_leaves_out_the_logging_options() {
         let line = command_line(
             [
                 "read",
+                "0x20",
                 "--log-file",
                 "C:\\my logs\\a.log",
-                "--address",
+                "--addr",
                 "0x45",
-                "--reg",
-                "0x20",
                 "--log-file=x",
                 "--log",
                 "--no-log",
             ]
             .map(String::from),
         );
-        assert_eq!(line, "read --address 0x45 --reg 0x20");
+        assert_eq!(line, "read 0x20 --addr 0x45");
         // An argument with spaces is quoted, so the line can be read back.
         assert_eq!(
-            command_line(["slave", "--data", "aa bb"].map(String::from)),
-            r#"slave --data "aa bb""#
+            command_line(["slave", "write", "aa bb"].map(String::from)),
+            r#"slave write "aa bb""#
         );
     }
 
     #[test]
-    fn rejects_unknown_action_values_during_argument_parsing() {
-        assert!(Cli::try_parse_from(["si104", "slave", "--action", "invalid"]).is_err());
-        assert!(Cli::try_parse_from(["si104", "recover", "--action", "invalid"]).is_err());
+    fn completion_scripts_do_not_offer_the_hidden_command() {
+        use clap_complete::Shell::{Bash, Elvish, Fish, PowerShell, Zsh};
+        let cases = [
+            (Bash, " i2c ", "__subcmd__i2c"),
+            (Zsh, "'i2c:", "(i2c)"),
+            (Fish, "-a \"i2c\"", "using_subcommand i2c"),
+            (PowerShell, "new('i2c',", "'si104;i2c'"),
+            (Elvish, "cand i2c ", "&'si104;i2c'"),
+        ];
+        for (shell, candidate, branch) in cases {
+            let script = completion_script(shell);
+            assert!(!script.contains(candidate), "{shell:?} offers i2c");
+            assert!(script.contains(branch), "{shell:?} lost the i2c branch");
+        }
+    }
+
+    #[test]
+    fn replaced_cli_options_are_rejected() {
+        assert!(Cli::try_parse_from(["si104", "slave", "configure"]).is_ok());
+        assert!(Cli::try_parse_from(["si104", "slave", "configure", "0x42"]).is_ok());
+        assert!(Cli::try_parse_from(["si104", "slave", "write", "cafe"]).is_ok());
+        assert!(Cli::try_parse_from(["si104", "raw", "0", "0x1f"]).is_ok());
+        assert!(Cli::try_parse_from(["si104", "reset"]).is_ok());
+        assert!(Cli::try_parse_from(["si104", "abort"]).is_ok());
+        assert!(Cli::try_parse_from(["si104", "reset", "--ch", "2"]).is_ok());
+        assert!(Cli::try_parse_from(["si104", "slave", "invalid"]).is_err());
+        assert!(Cli::try_parse_from(["si104", "recover", "reset"]).is_err());
+        assert!(Cli::try_parse_from(["si104", "recover", "abort"]).is_err());
+        assert!(Cli::try_parse_from(["si104", "slave", "--action", "configure"]).is_err());
+        assert!(Cli::try_parse_from(["si104", "scan", "--ch", "2"]).is_ok());
+        assert!(Cli::try_parse_from(["si104", "info", "--iic", "2"]).is_ok());
+        assert!(Cli::try_parse_from(["si104", "info", "--ch", "2"]).is_err());
+        assert!(Cli::try_parse_from(["si104", "map", "examples/slave-register.toml"]).is_ok());
+        assert!(Cli::try_parse_from(["si104", "slave", "load", "x.toml"]).is_err());
+        assert!(Cli::try_parse_from(["si104", "map"]).is_err());
+        assert!(Cli::try_parse_from(["si104", "map", "x.toml", "--ch", "2"]).is_err());
+        assert!(Cli::try_parse_from(["si104", "scan", "--channel", "2"]).is_err());
+        assert!(Cli::try_parse_from(["si104", "scan", "--mode", "1"]).is_err());
+        assert!(Cli::try_parse_from(["si104", "scan", "--bus-hz", "250000"]).is_err());
+        assert!(Cli::try_parse_from(["si104", "slave", "write", "--data", "cafe"]).is_err());
+        assert!(Cli::try_parse_from(["si104", "slave", "read", "--size", "2"]).is_err());
+        assert!(Cli::try_parse_from(["si104", "slave", "configure", "--addr", "0x42"]).is_err());
+        assert!(
+            Cli::try_parse_from(["si104", "raw", "--interface", "0", "--command", "0x1f"]).is_err()
+        );
+        assert!(Cli::try_parse_from(["si104", "slave", "configure", "--logic", "raw"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["si104", "slave", "configure", "--slave-mode", "raw"]).is_err()
+        );
     }
 
     #[test]
@@ -2120,52 +2668,25 @@ mod cli_tests {
         };
         assert!(parse(&[
             "read",
-            "--address",
-            "0x45",
-            "--reg",
             "0x20",
+            "--addr",
+            "0x45",
             "--timeout",
             "60000"
         ]));
         for command in [
-            vec![
-                "read",
-                "--address",
-                "0x45",
-                "--reg",
-                "0x20",
-                "--timeout",
-                "60001",
-            ],
-            vec![
-                "i2c",
-                "--address",
-                "0x45",
-                "--rx",
-                "1",
-                "--timeout",
-                "65535",
-            ],
+            vec!["read", "0x20", "--addr", "0x45", "--timeout", "60001"],
+            vec!["i2c", "--addr", "0x45", "--rx", "1", "--timeout", "65535"],
             vec![
                 "write",
-                "--address",
-                "0x45",
-                "--reg",
                 "0x20",
-                "--data",
                 "aa",
-                "--timeout",
-                "60001",
-            ],
-            vec![
-                "slave",
-                "--action",
-                "configure",
                 "--addr",
-                "0x42",
+                "0x45",
                 "--timeout",
                 "60001",
             ],
+            vec!["slave", "configure", "0x42", "--timeout", "60001"],
         ] {
             assert!(!parse(&command), "{command:?}");
         }
@@ -2184,9 +2705,8 @@ mod cli_tests {
         let mode = |value: &str| match Cli::try_parse_from([
             "si104",
             "slave",
-            "--action",
             "configure",
-            "--slave-mode",
+            "--logic",
             value,
         ])
         .unwrap()
@@ -2199,21 +2719,13 @@ mod cli_tests {
         assert_eq!(mode("mailbox"), Some(1));
         assert_eq!(mode("register"), Some(2));
         assert_eq!(mode("2"), Some(2));
-        assert!(Cli::try_parse_from([
-            "si104",
-            "slave",
-            "--action",
-            "configure",
-            "--slave-mode",
-            "3"
-        ])
-        .is_err());
+        assert!(Cli::try_parse_from(["si104", "slave", "configure", "--logic", "3"]).is_err());
         // The names are what the help and Tab completion list.
         let root = Cli::command();
         let slave = root.find_subcommand("slave").unwrap();
         let names: Vec<String> = slave
             .get_arguments()
-            .find(|arg| arg.get_long() == Some("slave-mode"))
+            .find(|arg| arg.get_long() == Some("logic"))
             .unwrap()
             .get_value_parser()
             .possible_values()
@@ -2237,11 +2749,11 @@ mod cli_tests {
         assert_eq!(
             hint(
                 "slave",
-                &["slave", "--action", "configure", "--reg", "0x10"],
+                &["slave", "configure", "--reg", "0x10"],
                 true
             )
             .as_deref(),
-            Some("the slave command takes no register: `--reg` belongs to `read` and `write`, and a register-mode slave is `--slave-mode register`")
+            Some("the slave command takes no register: put REG after `read` or `write`; a register-mode slave is `--logic register`")
         );
         assert_eq!(
             hint("foobar", &["foobar"], true).as_deref(),
@@ -2296,7 +2808,7 @@ mod cli_tests {
                 .json
         };
         assert!(json(&["--json", "scan"]));
-        assert!(json(&["read", "--reg", "0x20", "--json"]));
+        assert!(json(&["read", "0x20", "--json"]));
         assert!(!json(&["scan"]));
     }
 
@@ -2321,26 +2833,11 @@ mod cli_tests {
 
     #[test]
     fn register_commands_accept_ten_bit_addresses_only_when_requested() {
+        assert!(
+            Cli::try_parse_from(["si104", "read", "0x20", "--addr", "0x155", "--addr10",]).is_ok()
+        );
         assert!(Cli::try_parse_from([
-            "si104",
-            "read",
-            "--address",
-            "0x155",
-            "--addr10",
-            "--reg",
-            "0x20"
-        ])
-        .is_ok());
-        assert!(Cli::try_parse_from([
-            "si104",
-            "write",
-            "--address",
-            "0x155",
-            "--addr10",
-            "--reg",
-            "0x20",
-            "--data",
-            "aa"
+            "si104", "write", "0x20", "aa", "--addr", "0x155", "--addr10",
         ])
         .is_ok());
         assert!(check_i2c_args(0, 0x3ff, 100_000, 0, true).is_ok());
@@ -2366,13 +2863,14 @@ mod cli_tests {
         assert_eq!(
             names,
             [
-                "comp", "config", "list", "info", "vcc", "i2c", "scan", "read", "write", "slave",
-                "recover", "spi", "spitx", "spist", "spistop", "raw", "watch",
+                "comp", "config", "list", "info", "vcc", "i2c", "scan", "read", "write", "map",
+                "slave", "reset", "abort", "spi", "spitx", "spist", "spistop", "raw", "watch",
             ]
             .map(String::from)
         );
         // The long names are gone, not hidden behind aliases.
         for old in [
+            "recover",
             "enumerate",
             "read-regs",
             "write-regs",
@@ -2402,6 +2900,8 @@ mod cli_tests {
             addr: None,
             role: None,
             json: false,
+            active_regmap: None,
+            pending_regmap: None,
         };
         assert_eq!(
             config_rows(&ctx, Some(Path::new("C:/cfg/si104.toml"))),
@@ -2409,9 +2909,7 @@ mod cli_tests {
                 ("Config file", "C:/cfg/si104.toml".to_string()),
                 ("Profile", "lab".to_string()),
                 ("Adapter", "...CDEF".to_string()),
-                ("I2C channel", "2".to_string()),
-                ("I2C mode", "3 (custom)".to_string()),
-                ("Bus rate (mode 3 only)", "250000 Hz".to_string()),
+                ("I2C", "channel=2 rate=250 kHz (custom)".to_string()),
             ]
         );
     }

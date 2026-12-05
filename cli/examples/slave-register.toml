@@ -1,0 +1,20 @@
+[slave]
+channel = 2
+address = 0x42
+mode = "register"
+register_width = 8
+max_rate_hz = 100000
+default_value = 0x00
+default_access = "deny"
+
+[[registers]]
+address = 0x00
+len = 4
+access = "rw"
+data = [0xCA, 0xFE, 0xBA, 0xBE]
+
+[[registers]]
+address = 0x10
+len = 1
+access = "ro"
+data = [0x42]

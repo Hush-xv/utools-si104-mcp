@@ -7,9 +7,7 @@ use crate::interrupt;
 use crate::journal;
 use crate::run as run_command;
 use crate::ui::{self, Captured};
-use crate::{
-    bad_arg, clap_failure, session_only, shell, Cli, CmdResult, Commands, Ctx, SlaveAction,
-};
+use crate::{bad_arg, clap_failure, session_only, Cli, CmdResult, Commands, Ctx};
 use clap::Parser;
 use serde_json::{json, Value};
 use std::io::{IsTerminal, Write};
@@ -39,6 +37,23 @@ const LIVE_WIDTH: usize = 79;
 
 /// The options typed after the command, and the command without them.
 type AfterCommand<'a> = (Option<Duration>, Option<u64>, Vec<&'a str>);
+
+fn bad_arg_output(message: String, json_output: bool) -> CmdResult<()> {
+    #[cfg(debug_assertions)]
+    eprintln!("[debug] watch::bad_arg_output: json={json_output} message={message}");
+    if json_output {
+        ui::report_error(
+            "argument",
+            &format!("invalid argument: {message}"),
+            2,
+            &[],
+            true,
+        );
+        Err(2)
+    } else {
+        Err(bad_arg(message))
+    }
+}
 
 /// `--interval DURATION` and `--count N` typed after the command. They are
 /// clap's options of `watch` too, for before the command; typed after it,
@@ -99,17 +114,20 @@ fn refused(cmd: &Commands) -> Option<&'static str> {
             persist: false,
             ..
         } => None,
-        // `read` and `pop` take what a master sent: that is what is watched.
-        Commands::Slave {
-            action: SlaveAction::Read | SlaveAction::Pop,
-            ..
-        } => None,
         Commands::I2c { tx: Some(_), .. } => Some("i2c with --tx"),
         Commands::Spi { tx: Some(_), .. } => Some("spi with --tx"),
         Commands::I2c { .. } => Some("i2c without --rx"),
         Commands::Spi { .. } => Some("spi without --rx"),
         Commands::Vcc { .. } => Some("vcc with --on or --off"),
-        Commands::Slave { .. } => Some("slave write, push or configure"),
+        Commands::Slave {
+            action: _action, ..
+        } => {
+            #[cfg(debug_assertions)]
+            eprintln!(
+                "[debug] watch::refused: action={_action:?} result=refused (may consume buffered data or reconfigure channel)"
+            );
+            Some("slave read, write, push, pop or configure")
+        }
         _ => Some("that command"),
     }
 }
@@ -247,32 +265,40 @@ pub fn run(
     rest: &[String],
     ctx: &Ctx,
 ) -> CmdResult<()> {
+    let json_requested = ctx.json || rest.iter().any(|part| part.as_str() == "--json");
     let tail: Vec<&str> = rest.iter().map(String::as_str).collect();
-    let (after_interval, after_count, command) = options(&tail).map_err(bad_arg)?;
+    let (after_interval, after_count, command) = match options(&tail) {
+        Ok(options) => options,
+        Err(message) => return bad_arg_output(message, json_requested),
+    };
     let interval = after_interval.or(interval).unwrap_or(DEFAULT_INTERVAL);
     let count = after_count.or(count);
-    let parts = shell::short_form(&command);
-    let cli = Cli::try_parse_from(std::iter::once("si104").chain(parts.iter().copied()))
-        .map_err(|error| clap_failure(error, command.first().copied(), true))?;
+    let cli = Cli::try_parse_from(std::iter::once("si104").chain(command.iter().copied()))
+        .map_err(|error| clap_failure(error, command.first().copied(), true, json_requested))?;
     // What `watch` repeats is the command, options of the run included:
     // those go before the word.
     if cli.log || cli.no_log || cli.log_file.is_some() {
-        return Err(bad_arg(
+        return bad_arg_output(
             "--log, --log-file and --no-log are not part of the command `watch` repeats: type them before `watch` (`si104 --log-file run.log watch read ...`), or set them when the shell starts".into(),
-        ));
+            json_requested,
+        );
     }
-    if let Some(code) = session_only(&cli) {
+    if let Some(code) = session_only(&cli, json_requested || cli.json) {
         return Err(code);
     }
     let Some(cmd) = cli.command else {
-        return Err(bad_arg(
+        return bad_arg_output(
             "watch needs the command to repeat, e.g. `watch read 0x20 4`".into(),
-        ));
+            json_requested,
+        );
     };
     if let Some(asked_for) = refused(&cmd) {
-        return Err(bad_arg(format!(
-            "watch repeats read-only commands only (read, scan, vcc, spist, i2c or spi with --rx and no --tx, slave read or pop), not {asked_for}"
-        )));
+        return bad_arg_output(
+            format!(
+                "watch repeats read-only commands only (read, scan, vcc, spist, i2c or spi with --rx and no --tx), not {asked_for}"
+            ),
+            json_requested || cli.json,
+        );
     }
     // A `--serial` on the line wins over the session's.
     let ctx = Ctx {
@@ -308,11 +334,15 @@ pub fn run(
         samples += 1;
         // A usage error comes out the same every time: nothing to wait for.
         if result == Err(2) {
-            for hint in &captured.hints {
-                ui::hint(hint);
-            }
-            for error in &captured.errors {
-                ui::error(error);
+            if json {
+                println!("{}", ui::document(&captured, false, 2));
+            } else {
+                for hint in &captured.hints {
+                    ui::hint(hint);
+                }
+                for error in &captured.errors {
+                    ui::error(error);
+                }
             }
             return Err(2);
         }
@@ -395,17 +425,19 @@ pub fn run(
     };
     let ok = exit == 0;
     if json {
-        println!(
-            "{}",
-            json!({
-                "ok": ok,
-                "exit_code": exit,
-                "samples": samples,
-                "changes": changes,
-                "errors": errors,
-                "duration_s": (duration * 10.0).round() / 10.0,
-            })
-        );
+        let mut document = ui::status_document(ok, exit);
+        if !ok {
+            document["error"]["messages"] = json!([if interrupted {
+                "watch interrupted"
+            } else {
+                "one or more samples failed"
+            }]);
+        }
+        document["samples"] = json!(samples);
+        document["changes"] = json!(changes);
+        document["errors"] = json!(errors);
+        document["duration_s"] = json!((duration * 10.0).round() / 10.0);
+        println!("{document}");
     } else {
         ui::result(&[
             ("samples", samples.to_string()),
@@ -467,7 +499,7 @@ mod tests {
     #[test]
     fn only_what_reads_is_repeated() {
         let command = |args: &[&str]| {
-            Cli::try_parse_from(std::iter::once("si104").chain(shell::short_form(args)))
+            Cli::try_parse_from(std::iter::once("si104").chain(args.iter().copied()))
                 .unwrap()
                 .command
                 .unwrap()
@@ -480,28 +512,37 @@ mod tests {
         may(&["scan"]);
         may(&["vcc"]);
         may(&["spist"]);
-        may(&["i2c", "--address", "0x45", "--rx", "2"]);
+        may(&["i2c", "--addr", "0x45", "--rx", "2"]);
         may(&["spi", "--rx", "2"]);
-        may(&["slave", "read", "4"]);
-        may(&["slave", "pop", "2"]);
-        may_not(&["write", "--reg", "0x20", "--data", "aa"], "that command");
+        may_not(
+            &["slave", "read", "4"],
+            "slave read, write, push, pop or configure",
+        );
+        may_not(
+            &["slave", "pop", "2"],
+            "slave read, write, push, pop or configure",
+        );
+        may_not(&["write", "0x20", "aa"], "that command");
         // A pointer of one byte is still a write, each sample.
         may_not(
-            &["i2c", "--address", "0x45", "--tx", "20", "--rx", "2"],
+            &["i2c", "--addr", "0x45", "--tx", "20", "--rx", "2"],
             "i2c with --tx",
         );
-        may_not(&["i2c", "--address", "0x45", "--tx", "aa"], "i2c with --tx");
+        may_not(&["i2c", "--addr", "0x45", "--tx", "aa"], "i2c with --tx");
         may_not(&["spi", "--tx", "aa", "--rx", "2"], "spi with --tx");
-        may_not(&["i2c", "--address", "0x45"], "i2c without --rx");
+        may_not(&["i2c", "--addr", "0x45"], "i2c without --rx");
         may_not(&["spi"], "spi without --rx");
         may_not(&["vcc", "--on"], "vcc with --on or --off");
         may_not(&["vcc", "--off"], "vcc with --on or --off");
-        may_not(&["slave", "write", "aa"], "slave write, push or configure");
+        may_not(
+            &["slave", "write", "aa"],
+            "slave read, write, push, pop or configure",
+        );
         may_not(
             &["slave", "configure", "0x42"],
-            "slave write, push or configure",
+            "slave read, write, push, pop or configure",
         );
-        may_not(&["raw", "--command", "0x1E"], "that command");
+        may_not(&["raw", "4", "0x1E"], "that command");
     }
 
     fn fields(pairs: &[(&str, &str)]) -> Sample {
@@ -653,12 +694,10 @@ mod tests {
         assert_eq!(rest, ["vcc"]);
         assert!(Cli::try_parse_from(["si104", "watch", "--interval", "5", "vcc"]).is_err());
         assert!(Cli::try_parse_from(["si104", "watch"]).is_err());
-        // The shell's short forms read as the options they stand for.
-        let read = Cli::try_parse_from(
-            std::iter::once("si104").chain(shell::short_form(&["read", "0x20", "4"])),
-        )
-        .unwrap()
-        .command;
+        // Register positionals are parsed directly by the shared CLI.
+        let read = Cli::try_parse_from(std::iter::once("si104").chain(["read", "0x20", "4"]))
+            .unwrap()
+            .command;
         assert!(matches!(read, Some(Commands::ReadRegs { ref reg, size: 4, .. }) if reg == "0x20"));
     }
 }

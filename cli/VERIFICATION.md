@@ -16,7 +16,7 @@ shell 的 `profile` 命令是用管道把命令喂给 shell 实测的：`profile
 
 功能矩阵实测（2026-12-03 17:45，70 项全过）：IIC0↔IIC2 回环上 raw / register / mailbox 三种从机与主机双向读写、16-bit 指针的区分性检查、100k / 400k / 1M / 250k 自定义速率、四个主机命令对从机通道的拦截且从机不受影响、`--vcc-mon`；SPI D0↔D1 回环 8 / 16 / 32 位、50 kHz / 10 MHz / 40 MHz、模式 3、LSB first 逐字节一致，4 字节长发送走直发且不改动旧记录，512 字节走分块上传并留下 `done_ok` 记录；`vcc --off` 后事务报 `firmware_status=11 (NO_POWER)` 并带提示，`--on --persist` 恢复后总线恢复；15 项参数错误都以 2 退出。与 MCP server 交叉对照也一致：MCP server 配置从机、CLI 当主机读写，再反过来，寄存器内容、扫描结果、SPI 回环、识别信息和能力上限逐项相同。
 
-易用性改动（2026-12-03 18 点）：`--rate 250k` 和 `--hz 10M` 已在硬件上确认生效（通道状态显示 `250 kHz (custom)`，SPI 回环读回一致）；shell 的 `addr` / `read` / `write` 通过管道实测，`--address` 仍然优先于会话地址；`tests/cli_func_test.sh` 82 项全过，38 项单元测试通过，clippy 零警告。提示符里显示目标和速率的效果只有单元测试，没在真终端里看过。
+易用性改动（2026-12-03 18 点）：`--rate 250k` 和 `--hz 10M` 已在硬件上确认生效（通道状态显示 `250 kHz (custom)`，SPI 回环读回一致）；shell 的 `addr` / `read` / `write` 通过管道实测，`--addr` 仍然优先于会话地址；`tests/cli_func_test.sh` 82 项全过，38 项单元测试通过，clippy 零警告。提示符里显示目标和速率的效果只有单元测试，没在真终端里看过。
 
 统一用词（2026-12-03 19:35）：选项 `--speed` 改名 `--rate`，shell 词 `speed` 改名 `rate`、`target` 改名 `addr`，三个 I2C 会话词在 `help` 里归入 I2C 一组。`rate 100000` 按 Hz 解析并识别成 100 kHz 预设，`--rate 250k` 在硬件上下到了通道，旧的 `--speed` 以 2 退出。选项一律保持两个横线，没有单字母简写。功能测试 85 项全过，38 项单元测试通过。
 
@@ -26,13 +26,13 @@ shell 的 `profile` 命令是用管道把命令喂给 shell 实测的：`profile
 
 打磨（2026-12-04 11:53）：都是把出错路径实际跑一遍之后发现的。shell 里 `help read`、`scan --help` 以前在日志里被记成错误或正常命令，现在不进日志；`info` 和 `list` 的回答进了日志；`adapter 21F0` 能按屏幕上显示的尾巴选中适配器；`raw --interface 7` 从设备错误（退出码 1）改成参数错误（退出码 2）；10 位地址不带 `--addr10` 时提示加在错误行后面；单发命令的 `--log` 改成一天一个文件，连跑两次确认追加在同一个文件里；日志每行带上日期。功能测试 97 项全过，49 项单元测试通过，clippy 零警告。
 
-使用体验（2026-12-04 12:20）：按“扫描、选地址、读写”这条最常用的路径实际走了一遍，改了这些。`slave` 命令不再因为漏写选项就把从机挪走：raw 从机配在 0x42，不带 `--addr` 的 `write` / `read` 之后地址还是 0x42，主机照常读到 `cafebabe`；寄存器从机（16 位指针、400k）不带选项 `read` 保持原样，`configure --rate 100k` 只改速率。第一版规则把 16 位指针也带到了 mailbox 从机上，功能测试当场抓到（`pop` 少了 1 个字节），已限定为只在逻辑模式不变时继承。`info` 多了一行总览，启动摘要多了 `Channels` 和 `VCC` 两行。`addr ` 和 `--address=` 之后按 Tab 列出最近一次扫描到的地址。读取 4 字节起就附偏移。复位后的通道在提示符里重新算主机。功能测试 102 项全过，50 项单元测试通过，clippy 零警告。没验证的：提示符主从标志的变化和 Tab 补全列表的显示要在真终端里看，管道里没有提示符。
+使用体验（2026-12-04 12:20）：按“扫描、选地址、读写”这条最常用的路径实际走了一遍，改了这些。`slave` 命令不再因为漏写选项就把从机挪走：raw 从机配在 0x42，不带 `--addr` 的 `write` / `read` 之后地址还是 0x42，主机照常读到 `cafebabe`；寄存器从机（16 位指针、400k）不带选项 `read` 保持原样，`configure --rate 100k` 只改速率。第一版规则把 16 位指针也带到了 mailbox 从机上，功能测试当场抓到（`pop` 少了 1 个字节），已限定为只在逻辑模式不变时继承。`info` 多了一行总览，启动摘要多了 `Channels` 和 `VCC` 两行。`addr ` 和 `--addr=` 之后按 Tab 列出最近一次扫描到的地址。读取 4 字节起就附偏移。复位后的通道在提示符里重新算主机。功能测试 102 项全过，50 项单元测试通过，clippy 零警告。没验证的：提示符主从标志的变化和 Tab 补全列表的显示要在真终端里看，管道里没有提示符。
 
 模拟用户审查后的修正（2026-12-04 14:05）：两个只读代理在台架上分别按“第一次上手、不看文档”和“先读 README 的测试工程师”两种方式使用，报的问题逐条回到硬件和源码上复核后再改。
 
-- `i2c` 帮助里的例子 `--tx 2000 --rx 2` 注释写的是“Write 0x2000”，实际 `--tx` 是字节串：实测它在寄存器从机上把寄存器 0x20 从 `aa` 改成了 `00`。例子改成 `--tx 20 --rx 2`（只设指针再读，等同 `read --reg 0x20 --size 2`），台架上确认读回 `11223344`；`--tx` 的说明补了一句“`20` 是一个字节，`2000` 是两个”。
-- `--slave-mode` 接受 `raw` / `mailbox` / `register`，数字仍然可用。
-- `slave` 只在这条命令配置了通道时输出状态块。地址保持没变，由随后主机照常读到 `cafebabe` 证明；不带选项的 `read` 之后用 `info --verbose --channel 2` 确认还是寄存器模式、16 位指针。
+- `i2c` 帮助里的例子 `--tx 2000 --rx 2` 注释写的是“Write 0x2000”，实际 `--tx` 是字节串：实测它在寄存器从机上把寄存器 0x20 从 `aa` 改成了 `00`。例子改成 `--tx 20 --rx 2`（只设指针再读，等同 `read 0x20 2`），台架上确认读回 `11223344`；`--tx` 的说明补了一句“`20` 是一个字节，`2000` 是两个”。
+- `--logic` 接受 `raw` / `mailbox` / `register`，数字仍然可用。
+- `slave` 只在这条命令配置了通道时输出状态块。地址保持没变，由随后主机照常读到 `cafebabe` 证明；不带选项的 `read` 之后用 `info --verbose --ch 2` 确认还是寄存器模式、16 位指针。
 - `spist` 加了标题 `Long send` 和一句“记录由适配器跨会话保留”。
 - shell 里出错的行一律以 `(exit code N)` 结束（之前只有设备出错才打印），日志里对应记 `exit 2`，不再有 `error` 这种结果。未知命令提示敲 `help`；`scan --profile lab` 提示改用 `profile NAME`；`slave --reg 0x10` 在参数解析器那句“相似参数 `--reg16`”之后补一行正确去向。
 - `read` / `write` 没设 `addr` 时提示它读的是会话器件的寄存器。
@@ -42,7 +42,7 @@ shell 的 `profile` 命令是用管道把命令喂给 shell 实测的：`profile
 
 功能测试 118 项全过，单元测试 54 项通过，clippy 零警告。没改的：只写不读的 `i2c --tx` 仍输出 `rx_hex=  rx_bytes=0`。
 
-小打磨（2026-12-04 14:16）：只写不读的 `i2c --tx` 改为输出 `written_bytes=N`，不再打空的 `rx_hex=  rx_bytes=0`（`--rx` 大于 0 时输出不变，读写键保留）；从机 `--action read` / `pop` 读到空数据时在标准错误上补一行提示，讲清两个缓冲的方向；`--rate` 的 Tab 补全列出 `100k` / `400k` / `1m`；日志打不开的英文原因多翻两个常见错误（文件已存在、路径里有文件不是文件夹）。README 补了当天日志文件里"每次运行一条头"的说明。功能测试 120 项全过（新增纯写输出、空读提示两项），单元测试 54 项通过，clippy 零警告，正式 exe 已重建。
+小打磨（2026-12-04 14:16）：只写不读的 `i2c --tx` 改为输出 `written_bytes=N`，不再打空的 `rx_hex=  rx_bytes=0`（`--rx` 大于 0 时输出不变，读写键保留）；从机 `slave read` / `slave pop` 读到空数据时在标准错误上补一行提示，讲清两个缓冲的方向；`--rate` 的 Tab 补全列出 `100k` / `400k` / `1m`；日志打不开的英文原因多翻两个常见错误（文件已存在、路径里有文件不是文件夹）。README 补了当天日志文件里"每次运行一条头"的说明。功能测试 120 项全过（新增纯写输出、空读提示两项），单元测试 54 项通过，clippy 零警告，正式 exe 已重建。
 
 `--profile` 全局化与测试框架修复（2026-12-04 17:45）：`--profile` 改成全局选项，`si104 scan --profile lab`（写在命令后）和 `--profile=NAME` 形式都生效，真机确认解析出的通道/速率与写在前面完全一致，未知名字两个位置报同样的错；shell 里仍被拒绝并提示 `profile <敲的名字>`，拒绝后的 `config` 证明会话未被改动。参数提示里为旧行为准备的两条 `--profile` 分支删除。功能测试加了 `== profiles` 一节共 7 项；过程中抓到并修掉测试框架自身的两个缺陷：exe 相对路径在换目录的检查下失效（开头统一转绝对路径），以及 `(cd … && check …)` 在子 shell 里计数、失败不计入 `fail`（新增 `check_in` 只在执行命令时换目录）；用不存在的 exe 注入验证失败会被计数（`passed 2, failed 122`）。单元测试 55 项（新增 profile 解析位置测试），clippy、fmt 零警告，功能测试 125 项全过。
 
@@ -68,6 +68,38 @@ shell 的 `profile` 命令是用管道把命令喂给 shell 实测的：`profile
 - 结论：总线被从机拉住时，主机不放弃，等到 `--timeout` 才报 TIMEOUT；线一放开，事务马上继续。这与时钟拉伸兼容。没验证的见 README 的未验证清单：拉住的是 SCL 还是 SDA，放开后数据是否正确。
 - 坏状态的两个新现象：从机被寻址之前不占总线，被寻址之后拉住不放，之后的任何地址都要等满超时；这段时间它发给主机的不是寄存器内容。4 字节读两次都是 `a0860100`，8 字节读是 `a0860100 830c0000`；换下发的配置数值也不变，来源不明。
 - 顺带确认了 `--timeout` 的 USB 期限：在被拉住的总线上，`--timeout 3000`（USB 期限 4.5 秒）报的是固件的 TIMEOUT（`firmware_status=8`），先到期的是固件。
-- 过程：通道 2 被弄坏 4 次，每次 `recover --channel 2 --action reset` 后都恢复；最后从机重新配置，写入 `aabbccdd` 后读回一致。跳线实验（SCL 对地短接再松开）的台架一侧已验证：raw 从机装 256 字节递增数据，10 kHz 读 512 字节约 470 ms，数据是这 256 字节重复两遍（发送缓冲是 256 字节循环的）。
+- 过程：通道 2 被弄坏 4 次，每次 `recover reset --ch 2` 后都恢复；最后从机重新配置，写入 `aabbccdd` 后读回一致。跳线实验（SCL 对地短接再松开）的台架一侧已验证：raw 从机装 256 字节递增数据，10 kHz 读 512 字节约 470 ms，数据是这 256 字节重复两遍（发送缓冲是 256 字节循环的）。
 
 同一次文档整理：提示和 README 里“寄存器镜像只有 256 B”的说法改为“按 256 字节一页寻址”，依据是技术手册：每路镜像缓存 8192 字节，32 页各 256 字节，未映射页读为 0、写忽略。
+
+命令语法整理（2026-12-05）：动作写成位置参数，如 `slave configure`；通道和从机模式用 `--ch`、`--logic`。随后统一为 `slave configure 0x42`、`slave write cafebabe` 和 `raw 0 0x1F`，移除 `slave` 地址、数据、长度选项以及 `raw` 接口、命令选项；I2C 速率只保留 `--rate`，配置字段不变。恢复命令进一步缩为 `reset --ch 2`、`abort --ch 2`，旧拼法不接受。测试未运行。
+
+命令语法整理、寄存器映射和 `--json` 错误结构的功能测试（2026-12-05 下午，macOS Apple Silicon，同一台架）：上面的改动当时没有跑测试，这次补上。给 `slave load` 新增 22 项，全部在真机上通过：加载后读回核对，`--json` 报告核对的字节数和地址；定义的区块按文件读回，未定义地址是文件的默认值；`rw` 可写可读，`ro` 拒写且保持原值，`wo` 拒读，未定义地址读写都拒绝，读取在第一个被拒的字节处停下；速率超过文件的 `max_rate_hz` 时命令被拒，会话速率超限时加载被拒，上限以文件为准；从机通道不能同时是当前主机通道；对映射从机 `reset` 后映射撤销；这些规则只约束 shell 的 `read` / `write`，不约束 `i2c`；`--ch` 必须与文件一致，`slave load` 不接受额外的速率等选项；区块重叠、`len` 与数据长度不符、未知的权限词、文件不存在都以 2 退出。另有 6 项旧检查因为语法重排而过时（旧的提示语、`config` 的版式、日志主行的写法），按现在的输出改了断言，程序没有改。核对日志时发现 README 的日志示例把 `vcc` 的块写成带标题：实际 `vcc` 在屏幕和日志里都没有标题，只有 `info --iic`、`i2c --vcc-mon` 这类带标题的块才先记标题、字段多缩进一格。README 示例已改，并新增 2 项带标题块的日志检查。功能测试 203 项全过，连跑三遍一致；单元测试 88 项通过，clippy 和 fmt 零警告。没在 Windows Git Bash 上跑，`== register map` 一节转换临时目录路径的分支只走过 macOS 这一边。
+
+帮助和文案打磨（2026-12-05 傍晚，macOS Apple Silicon，同一台架）：`--help` 里 6 个全局选项（`--serial`、`--profile`、`--log`、`--log-file`、`--no-log`、`--json`）单独成 `Global options` 一节，每个子命令和 shell 的 `help <命令>` 都是自己的选项在前；根帮助是 `--script`、`-h`、`-V` 在前。各 `--help` 的示例注释对齐，`read`、`write` 的示例补了注释。`watch --help` 的两条 `read` 示例补上 `--addr`：之前照抄到 shell 外面会报 `--addr is required`，现在按示例的写法（加 `--count`）在真机上读到了 `cafebabe`。`slave load` 读不到映射文件、`si104 config` 读不到配置文件时，原因改走 `io_reason`，输出 `no such file or folder (os error 2)`，与 `--script` 一致（之前是系统原话，Windows 中文系统上是中文）。shell 里 `read` 没设地址的提示把例句 `addr 0x50` 统一成 `addr 0x45`。另用不存在的序列号把 README 的 13 条单发示例和各 `--help` 的示例逐条过了一遍参数检查（不打开适配器）：除上面 `watch` 的两条外都通过，`--script init.si104` 和 `--profile lab config` 依赖用户自己的文件。功能测试 203 项全过，连跑三遍一致；单元测试 89 项（新增映射文件缺失时的措辞一项），clippy 和 fmt 零警告。没验证的：真终端宽度下 `--help` 的折行（管道里按 100 列折），Windows 上没跑。
+
+让人用着顺手（2026-12-05 晚，macOS Apple Silicon，同一台架）：按“第一次上手的人会怎么敲”把常用操作在台架上走了一遍，改了走出来的五处。
+
+- `slave` 的数据操作（`write` / `read` / `push` / `pop`）不再把主机通道变成从机。之前 `si104 slave write cafebabe` 忘了 `--ch 2`，会把当前主机通道 0 配成地址 `0x30` 的 raw 从机，之后通道 0 上的 `read` 全部报它是从机；走流程时踩到两次。现在遇到主机通道报错并以 2 退出，提示用 `--ch` 指明从机通道或先 `slave configure ADDRESS`，通道保持原样；`slave configure` 不带地址也报错，`0x30` 默认值删除。`--json` 下是 `error.kind = "argument"`，提示在 `hints` 里。中途改过头一次：把首次 `configure` 的速率和超时也改成沿用通道状态，而那是主机的状态，功能测试当场抓到 raw 从机读写不对，已改回默认值（会话速率、1000 ms）。
+- 数量（`SIZE`、`--rx`、`slave read N`）接受 `0x` 前缀；`--timeout` 接受 `500ms`、`2s`、`0.5s`，纯数字仍是毫秒，越界报 `timeout must be 0..60000 ms`；数据的每一段都可以带 `0x`（`write 0x30 0xca 0xfe 0xba 0xbe`），同一段里重复仍是笔误。原来合法的写法不变。
+- 地址不带 `0x` 且不小于 10 时给一行提示：`--addr 42` 是十进制的 42，即 `0x2A`，`0x42` 可能才是想写的。单发命令和 shell 的 `addr` 都有。
+- `info` 的通道选项从 `--iic` 统一成 `--ch`，旧写法以 2 退出。
+- 找不到 libusb 时（mac 上没设 `SI104_LIBUSB`）给一行提示，说明该把它指向哪个文件；shell 启动画面上的那行也换成这句。
+
+功能测试 228 项全过（新增 25 项，连跑三遍一致）；单元测试 93 项（新增 4 项），clippy 和 fmt 零警告。没验证的：Windows 和 Linux 上找不到 libusb 时的原文是否也是 `cannot load libusb`（提示按这句话匹配），交互终端里 `addr` 提示的显示。
+
+少敲几步（2026-12-05 晚，macOS Apple Silicon，同一台架）：上一批修的是会卡住人的地方，这一批减的是常见任务的步数。
+
+- shell 里单独一次 `scan` 只找到一个器件、且会话还没选过器件时，自动把它设为当前器件，并打一行 `addr = 0x42  (the one device that answered)`；之后 `read 0x00 4` 不用先敲 `addr`。手动选过的地址不会被 `scan` 改掉，`--json` 下不打这行。找到两个及以上时不选：这条分支台架上测不到（一条总线只有一个器件），把判断抽成纯函数 `scan_selects`，由单元测试覆盖。
+- `slave` 不带 `--ch`、会话通道是主机时：适配器上恰好只有一个从机通道就用它，并打一行 `note: on channel 2, the one slave channel on this adapter`；有不止一个则报错并列出（`the slave channels are 2 (addr 0x42), 3 (addr 0x50)`），以 2 退出；一个也没有时沿用上一批的报错。`slave configure ADDRESS` 不带 `--ch` 仍把会话通道配成从机。真机上分别用零个、一个、两个从机通道核对过，通道 0 和 3 临时当过从机，已复位。
+- `si104.toml` 的 `[i2c]` 和 `[profiles.<名字>]` 可以写 `address = 0x42`：不带 `--addr` 的命令作用于它，`config`、`profile` 的显示里多一项 `addr=0x42`，`--addr` 仍然优先；越界报 `i2c.address must be 0..0x7F, got 0x80`。切换 profile 时地址跟着 profile 走；已加载映射时保留映射的地址。
+
+功能测试 243 项全过（新增 15 项，连跑三遍一致）；单元测试 94 项（新增 1 项），clippy 和 fmt 零警告。没验证的：`scan --ch all`（没做）；`slave` 自动选通道时操作日志的主行仍标会话通道，实际用的通道只在屏幕上的那行说明里。
+
+命令易用性整理（2026-12-05，macOS Apple Silicon，同一台架）：`slave load FILE` 直接替换为 `map FILE`，文件决定从机通道和速率；`info --ch N` 直接替换为 `info --iic N`，旧拼法不接受。shell 的 `help` 先列 `scan`、`addr`、`read`、`write`、`map`，`help quickstart` 从扫描后自动选中唯一设备开始。README、路径补全、脚本示例和功能测试同步。release 构建通过，单元测试 94 项、台架功能测试 243 项全过，clippy 和 fmt 零警告；另用管道查看了 `help` 和 `help quickstart` 的实际输出。未在 Windows 或 Linux 上运行。
+
+上一条改动的补核对（2026-12-05 晚，同一台架）：`shell.rs` 和 `main.rs` 在那次构建之后又改过，当前源码上单元测试是 93 过 1 败——`scan` 的说明已改成 `Find I2C devices; the shell selects a single match`，单测 `hint_explains_a_complete_command` 还断言着旧文案。断言已改。另有三处没跟上，一并改了：README 命令表的 `info` 行还写着 `--ch`（代码只认 `--iic`）；命令表缺 `map` 一行；`slave --help` 里 `[VALUE]` 的说明还写着 File，而 `slave` 已不接受文件。改后 fmt、clippy 零警告，单元测试 94 项、功能测试 243 项全过。
+
+shell 的报错措辞（2026-12-05 晚，同一台架）：真终端里 `help --cmd` / `help --info` 得到的是单发命令的报错（`Usage: si104 [OPTIONS] [COMMAND]`、`try '--help'`），在 shell 里都是误导。两处改动：`help` 后跟 `--` 开头的词由 shell 自己回答 `help takes a command name (no options), e.g. \`help read\``，不再交给 clap（`help read` 这类正常写法仍走 clap 显示完整帮助——第一版忘了加守卫把这条拦下了，真机核对时抓到，已加回）；shell 里 clap 解析失败的输出只保留错误行和 `tip:` 行，去掉 Usage 块和 `try '--help'`（单发命令的输出不变，`tip:` 这类有用信息保留）。`help` 行按既有设计不进操作日志，所以拒绝的 help 行也没有 `(exit code N)` 标记。功能测试 245 项全过（新增 2 项，连跑三遍一致），单元测试 94 项，clippy 和 fmt 零警告。
+
+`i2c` 命令转为隐藏（2026-12-05 晚，同一台架）：和 `read` / `write` 重叠，可见面收缩为"不打不出现"。命令加 `hide = true`：根 `--help`、shell 的 help 分组（Advanced I2C）、行首补全（`names()` / `command_names()` 过滤隐藏）都不再出现，shell 的 `watch ` 候选列表里也去掉；help 的 "Other" 兜底组同样过滤，避免它从分组里删掉后又掉进 Other 被列出。功能完整保留，`si104 i2c --help` 和 `help i2c` 仍可查看，它自己的选项补全照常。clap_complete 4.6.12 的生成器不跳过隐藏子命令，`comp` 生成的脚本里一级候选行按各 shell 的格式摘除（bash 摘 opts 列表、zsh 摘 `'i2c:` describe 行、fish 摘 `-a "i2c"` 候选、PowerShell 摘 `new('i2c',` 行、elvish 摘 `cand i2c` 行），case 分支保留，手工敲 `i2c` 后选项照常补全；生成器内部的条件/标题行（如 fish 的 `__fish_seen_subcommand_from … i2c …`）不是候选，保留。单测新增 2 项：隐藏命令不出现在行首补全和 watch 候选里但解析照常；五种补全脚本都没有 i2c 候选且分支仍在。`clap_complete::Shell` 标记 `#[non_exhaustive]`，过滤函数的 match 带通配臂。README：cli 命令表和单发示例删去 i2c，命令表后加一行脚注说明隐藏命令的存在与用法；根 README 口径改为 18 个子命令（另有隐藏的 i2c 裸传输）。功能测试 245 项全过（连跑三遍一致，测试未改），单元测试 96 项，clippy 和 fmt 零警告。没验证的：真终端里 Tab 补全的实际显示（逻辑由单测覆盖）。

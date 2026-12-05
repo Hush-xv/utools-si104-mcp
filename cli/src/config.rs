@@ -12,6 +12,7 @@
 //! [i2c]
 //! channel = 2
 //! mode = 1
+//! address = 0x42
 //! ```
 
 use std::collections::BTreeMap;
@@ -41,11 +42,12 @@ pub fn in_effect() -> Option<&'static Path> {
 /// The section each key belongs to. Written anywhere else (above every
 /// section, or inside another one) it gets a pointed error instead of
 /// being ignored.
-const KEY_SECTION: [(&str, &str); 4] = [
+const KEY_SECTION: [(&str, &str); 5] = [
     ("serial", "connection"),
     ("channel", "i2c"),
     ("mode", "i2c"),
     ("bus_hz", "i2c"),
+    ("address", "i2c"),
 ];
 
 #[derive(Debug, Default, Clone, PartialEq, Deserialize)]
@@ -66,6 +68,7 @@ pub struct Profile {
     pub channel: Option<u32>,
     pub mode: Option<u8>,
     pub bus_hz: Option<u32>,
+    pub address: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -74,6 +77,7 @@ pub struct Settings {
     pub channel: u32,
     pub mode: u8,
     pub bus_hz: u32,
+    pub address: Option<u32>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Deserialize)]
@@ -86,12 +90,15 @@ pub struct Connection {
 #[derive(Debug, Default, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct I2c {
-    /// Channel used when `--channel` is not given, 0-3
+    /// Channel used when `--ch` is not given, 0-3
     pub channel: Option<u32>,
     /// 0 = 100k, 1 = 400k, 2 = 1M, 3 = custom (`bus_hz` applies)
     pub mode: Option<u8>,
     /// Bus rate in Hz for `mode = 3`
     pub bus_hz: Option<u32>,
+    /// Device the I2C commands talk to when `--addr` is not given, 0..0x7F
+    /// (TOML takes it in hex: `address = 0x42`)
+    pub address: Option<u32>,
 }
 
 impl Config {
@@ -105,8 +112,14 @@ impl Config {
                 return Ok((Self::default(), None));
             }
             Err(error) => {
+                let reason = crate::util::io_reason(&error);
+                #[cfg(debug_assertions)]
+                eprintln!(
+                    "[debug] config::load: path={} result=cannot-read reason={reason}",
+                    path.display()
+                );
                 return Err(format!(
-                    "{}: cannot read configuration file: {error}",
+                    "{}: cannot read configuration file: {reason}",
                     path.display()
                 ));
             }
@@ -152,13 +165,20 @@ impl Config {
     }
 
     fn check_values(&self) -> Result<(), String> {
-        Self::check_i2c_values("i2c", self.i2c.channel, self.i2c.mode, self.i2c.bus_hz)?;
+        Self::check_i2c_values(
+            "i2c",
+            self.i2c.channel,
+            self.i2c.mode,
+            self.i2c.bus_hz,
+            self.i2c.address,
+        )?;
         for (name, profile) in &self.profiles {
             Self::check_i2c_values(
                 &format!("profiles.{name}"),
                 profile.channel,
                 profile.mode,
                 profile.bus_hz,
+                profile.address,
             )?;
             // A profile inherits what it leaves out, so its effective rate
             // must be valid too; else the first I2C command would be the one
@@ -180,12 +200,18 @@ impl Config {
         channel: Option<u32>,
         mode: Option<u8>,
         bus_hz: Option<u32>,
+        address: Option<u32>,
     ) -> Result<(), String> {
         if let Some(channel @ 4..) = channel {
             return Err(format!("{prefix}.channel must be 0..3, got {channel}"));
         }
         if let Some(mode @ 4..) = mode {
             return Err(format!("{prefix}.mode must be 0..3, got {mode}"));
+        }
+        if let Some(address @ 0x80..) = address {
+            return Err(format!(
+                "{prefix}.address must be 0..0x7F, got 0x{address:02X}"
+            ));
         }
         if let Some(bus_hz) = bus_hz {
             if mode == Some(3) && !(10_000..=1_000_000).contains(&bus_hz) {
@@ -223,6 +249,7 @@ impl Config {
                 .and_then(|p| p.bus_hz)
                 .or(self.i2c.bus_hz)
                 .unwrap_or(100_000),
+            address: profile.and_then(|p| p.address).or(self.i2c.address),
         })
     }
 
@@ -267,19 +294,20 @@ mod tests {
     #[test]
     fn reads_every_setting() {
         let config = Config::parse(
-            "[connection]\nserial = \"SI104ABC\"\n\n[i2c]\nchannel = 2\nmode = 3\nbus_hz = 250000\n",
+            "[connection]\nserial = \"SI104ABC\"\n\n[i2c]\nchannel = 2\nmode = 3\nbus_hz = 250000\naddress = 0x42\n",
         )
         .unwrap();
         assert_eq!(config.connection.serial.as_deref(), Some("SI104ABC"));
         assert_eq!(config.i2c.channel, Some(2));
         assert_eq!(config.i2c.mode, Some(3));
         assert_eq!(config.i2c.bus_hz, Some(250_000));
+        assert_eq!(config.i2c.address, Some(0x42));
     }
 
     #[test]
     fn profile_overrides_only_the_settings_it_defines() {
         let config = Config::parse(
-            "[connection]\nserial = \"BASE\"\n\n[i2c]\nchannel = 1\nmode = 3\nbus_hz = 250000\n\n[profiles.lab]\nserial = \"LAB\"\nchannel = 2\n",
+            "[connection]\nserial = \"BASE\"\n\n[i2c]\nchannel = 1\nmode = 3\nbus_hz = 250000\naddress = 0x50\n\n[profiles.lab]\nserial = \"LAB\"\nchannel = 2\naddress = 0x42\n",
         )
         .unwrap();
 
@@ -290,13 +318,21 @@ mod tests {
                 channel: 2,
                 mode: 3,
                 bus_hz: 250_000,
+                address: Some(0x42),
             }
         );
+        let base = config.resolve(None).unwrap();
+        assert_eq!(base.serial.as_deref(), Some("BASE"));
+        assert_eq!(base.channel, 1);
+        assert_eq!(base.address, Some(0x50));
+        // A profile that leaves the address out inherits it.
+        let config =
+            Config::parse("[i2c]\naddress = 0x50\n\n[profiles.lab]\nchannel = 2\n").unwrap();
+        assert_eq!(config.resolve(Some("lab")).unwrap().address, Some(0x50));
         assert_eq!(
-            config.resolve(None).unwrap().serial.as_deref(),
-            Some("BASE")
+            Config::parse("").unwrap().resolve(None).unwrap().address,
+            None
         );
-        assert_eq!(config.resolve(None).unwrap().channel, 1);
     }
 
     #[test]
@@ -325,6 +361,8 @@ mod tests {
         assert_eq!(error, "'channel' should be under [i2c], not [connection]!");
         let error = Config::parse("[i2c]\nserial = \"SI104ABC\"\n").unwrap_err();
         assert_eq!(error, "'serial' should be under [connection], not [i2c]!");
+        let error = Config::parse("address = 0x42\n").unwrap_err();
+        assert_eq!(error, "'address' should be under [i2c]!");
     }
 
     #[test]
@@ -372,6 +410,11 @@ mod tests {
             .contains("i2c.bus_hz must be 10000..1000000"));
         // The rate is only checked for custom mode.
         assert!(Config::parse("[i2c]\nmode = 1\nbus_hz = 5000\n").is_ok());
+        assert_eq!(
+            Config::parse("[profiles.sensor]\naddress = 0x80\n").unwrap_err(),
+            "profiles.sensor.address must be 0..0x7F, got 0x80"
+        );
+        assert!(Config::parse("[i2c]\naddress = 0x7F\n").is_ok());
     }
 
     #[test]

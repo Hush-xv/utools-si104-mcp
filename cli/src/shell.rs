@@ -1,6 +1,6 @@
 //! Interactive shell: line editing with completion, inline hints and syntax
 //! highlighting for the clap command set, plus the shell-only words
-//! (`help`, `clear`, `adapter`, `profile`, `channel`, `rate`, `addr`,
+//! (`help`, `clear`, `adapter`, `profile`, `ch`, `rate`, `addr`,
 //! `exit`). The prompt shows the session channel and its role.
 
 use std::borrow::Cow;
@@ -36,8 +36,8 @@ const SHELL_WORDS: [(&str, &str); 11] = [
         "Show or set the session profile, e.g. `profile lab`",
     ),
     (
-        "channel",
-        "Switch to a channel, e.g. `channel 2`; alone, show the current one",
+        "ch",
+        "Switch channel, e.g. `ch 2`; alone, show the current one",
     ),
     (
         "rate",
@@ -71,9 +71,8 @@ const FAINT: &str = "\x1b[2m";
 type SortKey = (String, String, String);
 
 /// Completion, hints and highlighting driven by the clap definitions, so
-/// they cannot drift from `--help`. The profile names come from the
-/// configuration file and the addresses from the last scan: the only
-/// candidates clap does not know.
+/// they cannot drift from `--help`. Profiles, scanned addresses and file
+/// paths supply the values clap cannot know.
 struct ShellCompleter {
     profiles: Vec<String>,
 }
@@ -164,6 +163,8 @@ fn is_shell_word(word: &str) -> bool {
 fn names() -> Vec<String> {
     let mut names: Vec<String> = Cli::command()
         .get_subcommands()
+        // A hidden command (i2c) still runs, but is not offered.
+        .filter(|command| !command.is_hide_set())
         .map(|c| c.get_name().to_string())
         .collect();
     names.extend(SHELL_WORDS.iter().map(|(word, _)| word.to_string()));
@@ -221,6 +222,24 @@ fn enum_value_candidates(command: Option<&str>, option: &str) -> Option<Vec<Stri
     Some(values.map(|value| value.get_name().to_string()).collect())
 }
 
+/// Values declared by a clap enum positional, such as the slave action.
+fn positional_value_candidates(command: Option<&str>) -> Vec<String> {
+    if command == Some("raw") {
+        return (0..=5).map(|interface| interface.to_string()).collect();
+    }
+    let command = spec(command);
+    let Some(arg) = command
+        .get_arguments()
+        .find(|arg| arg.get_index() == Some(1))
+    else {
+        return Vec::new();
+    };
+    arg.get_value_parser()
+        .possible_values()
+        .map(|values| values.map(|value| value.get_name().to_string()).collect())
+        .unwrap_or_default()
+}
+
 /// Values offered for options whose domain is small and fixed, or known
 /// from the last scan.
 fn value_candidates(command: Option<&str>, option: &str, addresses: &[String]) -> Vec<String> {
@@ -229,8 +248,12 @@ fn value_candidates(command: Option<&str>, option: &str, addresses: &[String]) -
     }
     match (command, option) {
         // What the last scan found: pick a device without typing its address.
-        (_, "address") => addresses.to_vec(),
-        (_, "channel") => ["0", "1", "2", "3"].map(str::to_string).to_vec(),
+        (_, "addr") => addresses.to_vec(),
+        (_, "ch") => {
+            #[cfg(debug_assertions)]
+            eprintln!("[debug] shell::value_candidates: option=--ch values=0..3");
+            ["0", "1", "2", "3"].map(str::to_string).to_vec()
+        }
         (_, "rate") => ["100k", "400k", "1m"].map(str::to_string).to_vec(),
         (_, "interface") => ["0", "1", "2", "3", "4", "5"].map(str::to_string).to_vec(),
         (_, "mode") => ["0", "1", "2", "3"].map(str::to_string).to_vec(),
@@ -245,6 +268,7 @@ fn value_candidates(command: Option<&str>, option: &str, addresses: &[String]) -
 fn command_names() -> Vec<SortKey> {
     Cli::command()
         .get_subcommands()
+        .filter(|command| !command.is_hide_set())
         .map(|c| {
             (
                 c.get_name().to_string(),
@@ -271,31 +295,24 @@ fn print_command_help() {
     let mut groups: Vec<(&str, Vec<(String, String)>)> = vec![
         (
             "Getting started",
-            ["config", "list", "info", "vcc"].map(&command).to_vec(),
+            ["list", "info", "vcc", "config"].map(&command).to_vec(),
         ),
         (
             "I2C",
             vec![
-                word(
-                    "channel [0-3]",
-                    "Switch to a channel; alone, show the current one",
-                ),
-                word(
-                    "rate [RATE]",
-                    "Show the bus rate; with a value, set it (100k, 400k, 1m or Hz)",
-                ),
-                word(
-                    "addr [ADDRESS]",
-                    "Show the target device address; with a value, set it",
-                ),
-                command("i2c"),
                 command("scan"),
+                word("addr [ADDRESS]", "Show or select the target device"),
                 command("read"),
                 command("write"),
-                command("slave"),
-                command("recover"),
+                command("map"),
+                word("ch [0-3]", "Show or select an I2C channel"),
+                word("rate [RATE]", "Show or set the I2C rate"),
                 command("watch"),
             ],
+        ),
+        (
+            "Advanced I2C",
+            vec![command("slave"), command("reset"), command("abort")],
         ),
         (
             "SPI",
@@ -326,7 +343,7 @@ fn print_command_help() {
         .collect();
     let other: Vec<(String, String)> = root
         .get_subcommands()
-        .filter(|c| c.get_name() != "help" && !listed.contains(&c.get_name()))
+        .filter(|c| !c.is_hide_set() && c.get_name() != "help" && !listed.contains(&c.get_name()))
         .map(|c| (c.get_name().to_string(), command(c.get_name()).1))
         .collect();
     if !other.is_empty() {
@@ -345,54 +362,35 @@ fn print_command_help() {
 }
 
 fn print_quickstart() {
+    #[cfg(debug_assertions)]
+    eprintln!("[debug] shell::print_quickstart: result=start");
     let steps = [
-        ("adapter", "List adapters; `adapter 1` selects one"),
-        (
-            "info",
-            "Identify the adapter; add --verbose for channel status",
-        ),
-        ("vcc", "Check I2C pull-up supply before a scan"),
-        ("channel 2", "Switch to I2C channel 2"),
-        ("rate 400k", "Set the bus rate to 400 kHz"),
-        ("scan", "List I2C addresses that acknowledge"),
-        ("addr 0x45", "Talk to the device at 0x45 from now on"),
-        ("read 0x20 4", "Read 4 bytes of register 0x20"),
-        ("write 0x20 11223344", "Write register bytes"),
-        (
-            "spi --tx a55a --rx 2",
-            "Check a D0-to-D1 loopback connection",
-        ),
-        (
-            "watch read 0x20 4",
-            "Repeat the read; show each change, Ctrl+C stops it",
-        ),
-        ("help <command>", "Show every option for one command"),
+        ("scan", "Find devices; select the only one automatically"),
+        ("addr 0x45", "Only if scan finds several devices"),
+        ("read 0x20 4", "Read 4 bytes from register 0x20"),
+        ("write 0x20 11 22 33 44", "Write 4 bytes to register 0x20"),
+        ("info --iic 2", "Show channel 2 status"),
     ];
     let width = steps.iter().map(|(name, _)| name.len()).max().unwrap_or(0) + 2;
     println!("{}", "Quick start".bold().cyan());
     for (name, about) in steps {
         println!("  {name:<width$}{about}");
     }
-    // No device at hand: with IIC0 wired to IIC2, channel 2 stands in for
-    // one, and the master stays on channel 0.
     println!(
         "\n{}",
-        "No device at hand: loop IIC0 to IIC2 and make channel 2 one"
+        "No device at hand: loop IIC0 to IIC2; run from cli/ or use your map path"
             .bold()
             .cyan()
     );
     let loopback = [
-        ("channel 2", "The far end becomes the session"),
-        ("slave configure 0x42", "A slave at 0x42 on channel 2"),
-        ("slave write cafebabe", "What a master will read from it"),
-        ("channel 0", "Back to the near end"),
-        ("addr 0x42", "Talk to that device"),
-        ("scan", "finds 0x42"),
-        ("read 0x20 4", "reads cafebabe"),
+        ("ch 0", "Use the master channel"),
         (
-            "write 0x20 11223344",
-            "writes to it; `channel 2`, `slave read 4` returns that, read it before scanning",
+            "map examples/slave-register.toml",
+            "Set up ch2 at 0x42 and select it",
         ),
+        ("read 0x00 4", "Read ca fe ba be"),
+        ("write 0x00 11 22 33 44", "Write four register bytes"),
+        ("read 0x00 4", "Read back 11 22 33 44"),
     ];
     let width = loopback
         .iter()
@@ -403,6 +401,8 @@ fn print_quickstart() {
     for (name, about) in loopback {
         println!("  {name:<width$}{about}");
     }
+    #[cfg(debug_assertions)]
+    eprintln!("[debug] shell::print_quickstart: result=ok");
 }
 
 fn child_command_names(parent_name: &str) -> Vec<SortKey> {
@@ -423,6 +423,92 @@ fn child_command_names(parent_name: &str) -> Vec<SortKey> {
         .collect()
 }
 
+fn complete_file_arg(line: &str, pos: usize) -> Option<(usize, Vec<Pair>)> {
+    // shortcut: file completion works at line end; handle mid-line edits if needed.
+    if pos != line.len() {
+        return None;
+    }
+    let prefix = line[..pos].trim_start();
+    let command_end = prefix.find(char::is_whitespace)?;
+    let command = &prefix[..command_end];
+    let rest = prefix[command_end..].trim_start();
+    let path = match command {
+        "source" | "map" => rest,
+        _ => return None,
+    };
+    if path.starts_with("--") {
+        return None;
+    }
+    #[cfg(debug_assertions)]
+    eprintln!("[debug] shell::complete_file_arg: command={command} path={path:?} result=start");
+    let start = pos - path.len();
+    let (path, quote) = match path.chars().next() {
+        Some(q @ ('\'' | '"')) => {
+            let inner = &path[q.len_utf8()..];
+            let inner = inner.strip_suffix(q).unwrap_or(inner);
+            if inner.contains(q) {
+                return Some((start, Vec::new()));
+            }
+            (inner, Some(q))
+        }
+        _ if path.chars().any(char::is_whitespace) => return Some((start, Vec::new())),
+        _ => (path, None),
+    };
+    let (directory, stem) = match path.rfind(std::path::is_separator) {
+        Some(index) => (&path[..=index], &path[index + 1..]),
+        None => ("", path),
+    };
+    let folder = if directory.is_empty() { "." } else { directory };
+    let mut candidates = Vec::new();
+    let entries = match std::fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(error) => {
+            #[cfg(debug_assertions)]
+            eprintln!("[debug] shell::complete_file_arg: folder={folder} result=error ({error})");
+            #[cfg(not(debug_assertions))]
+            let _ = error;
+            return Some((start, candidates));
+        }
+    };
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !name.starts_with(stem) || (stem.is_empty() && name.starts_with('.')) {
+            continue;
+        }
+        let mut value = format!("{directory}{name}");
+        if entry.path().is_dir() {
+            value.push(std::path::MAIN_SEPARATOR);
+        }
+        let needs_quote = quote.is_some()
+            || value.chars().any(char::is_whitespace)
+            || value.contains('\'')
+            || value.contains('"');
+        if needs_quote {
+            // shortcut: paths with both quote kinds are omitted until the shell supports escaping.
+            let Some(mark) = [quote.unwrap_or('"'), '"', '\'']
+                .into_iter()
+                .find(|mark| !value.contains(*mark))
+            else {
+                continue;
+            };
+            value = format!("{mark}{value}{mark}");
+        }
+        candidates.push(Pair {
+            display: value.clone(),
+            replacement: value,
+        });
+    }
+    candidates.sort_by(|a, b| a.replacement.cmp(&b.replacement));
+    #[cfg(debug_assertions)]
+    eprintln!(
+        "[debug] shell::complete_file_arg: command={command} candidates={} result=ok",
+        candidates.len()
+    );
+    Some((start, candidates))
+}
+
 /// Pure completion logic, unit-tested: where the replacement starts, and
 /// the candidates for the word being typed.
 fn complete(
@@ -431,6 +517,9 @@ fn complete(
     profiles: &[String],
     addresses: &[String],
 ) -> (usize, Vec<Pair>) {
+    if let Some(files) = complete_file_arg(line, pos) {
+        return files;
+    }
     let (start, word) = extract_word(line, pos, None, |c| c == ' ' || c == '=');
     let before: Vec<&str> = line[..start].split_whitespace().collect();
     let command = before.first().copied();
@@ -483,10 +572,22 @@ fn complete(
                     texts.push((profile.clone(), profile.clone(), profile.clone()));
                 }
             }
-            None if name == "channel" && before.len() == 1 => {
+            None if name == "ch" && before.len() == 1 => {
+                #[cfg(debug_assertions)]
+                eprintln!("[debug] shell::complete: command=ch values=0..3 result=offered");
                 for channel in 0..=3 {
                     let value = channel.to_string();
                     texts.push((value.clone(), value.clone(), value));
+                }
+            }
+            None if name == "slave" && before.get(1) == Some(&"configure") => {
+                #[cfg(debug_assertions)]
+                eprintln!(
+                    "[debug] shell::complete: command=slave action=configure addresses={} result=offered",
+                    addresses.len()
+                );
+                for address in addresses {
+                    texts.push((address.clone(), address.clone(), address.clone()));
                 }
             }
             None if name == "rate" && before.len() == 1 => {
@@ -506,8 +607,16 @@ fn complete(
             }
             // `watch `: the commands it may repeat.
             None if name == "watch" && before.len() == 1 => {
-                for value in ["i2c", "read", "scan", "slave", "spi", "spist", "vcc"] {
+                for value in ["read", "scan", "slave", "spi", "spist", "vcc"] {
                     texts.push((value.into(), value.into(), value.into()));
+                }
+            }
+            None if before.len() == 1 && !positional_value_candidates(Some(name)).is_empty() => {
+                let values = positional_value_candidates(Some(name));
+                #[cfg(debug_assertions)]
+                eprintln!("[debug] shell::complete: command={name} positional_values={values:?}");
+                for value in values {
+                    texts.push((value.clone(), value.clone(), value));
                 }
             }
             // Nested clap commands, such as `config show`.
@@ -549,9 +658,17 @@ fn sole_prefix(prefix: &str, candidates: &[String]) -> Option<String> {
 }
 
 /// What a complete command does and which options it needs, shown after the
-/// word is typed. rustyline appends the hint right after the line, so the
-/// text carries its own leading space.
+/// word is typed. rustyline appends the hint right after the line.
 fn describe(typed: &str) -> Option<String> {
+    if typed == "slave" {
+        return Some("configure ADDR | read/write | push/pop".into());
+    }
+    if typed == "read" {
+        return Some("REG [SIZE]  Read register bytes".into());
+    }
+    if typed == "write" {
+        return Some("REG DATA...  Write register bytes".into());
+    }
     if let Some((_, about)) = SHELL_WORDS.iter().find(|(word, _)| *word == typed) {
         return Some(format!(" {about}"));
     }
@@ -560,17 +677,18 @@ fn describe(typed: &str) -> Option<String> {
         return None;
     }
     let mut text = format!(" {}", cmd.get_about()?);
-    // `read` and `write` also take plain arguments in the shell, so the
-    // options are not "required" there.
-    let short_form = matches!(typed, "read" | "write");
-    let required: Vec<String> = if short_form {
-        Vec::new()
-    } else {
-        cmd.get_arguments()
-            .filter(|a| a.is_required_set() && !a.is_global_set())
-            .filter_map(|a| a.get_long().map(|long| format!("--{long}")))
-            .collect()
-    };
+    // Show required positional values and options in the command hint.
+    let required: Vec<String> = cmd
+        .get_arguments()
+        .filter(|a| a.is_required_set() && !a.is_global_set())
+        .filter_map(|a| {
+            a.get_long().map(|long| format!("--{long}")).or_else(|| {
+                a.get_value_names()
+                    .and_then(|names| names.first())
+                    .map(ToString::to_string)
+            })
+        })
+        .collect();
     if !required.is_empty() {
         text.push_str(&format!("   required: {}", required.join(" ")));
     }
@@ -678,29 +796,34 @@ fn highlight(line: &str) -> String {
 }
 
 fn banner(ctx: &Ctx) {
+    #[cfg(debug_assertions)]
+    eprintln!(
+        "[debug] shell::banner: channel={} result=start",
+        ctx.channel
+    );
     println!(
         "{}  USB-to-I2C/SPI Adapter Debug Shell",
         "SI104 CLI".bold().cyan()
     );
     println!();
 
+    let config = crate::config::in_effect().map_or_else(
+        || "built-in defaults".to_string(),
+        |path| path.display().to_string(),
+    );
     let mut rows = vec![
         (
             "Config",
-            crate::config::in_effect().map_or_else(
-                || "(not found; using built-in defaults)".to_string(),
-                |path| path.display().to_string(),
+            format!(
+                "{config} · profile {}",
+                ctx.profile.as_deref().unwrap_or("none")
             ),
         ),
         (
-            "Profile",
-            ctx.profile.as_deref().unwrap_or("(none)").to_string(),
-        ),
-        ("Adapter target", adapter_label(ctx.serial.as_deref())),
-        (
-            "I2C defaults",
+            "Target / I2C",
             format!(
-                "channel={} rate={}",
+                "{} · ch{} · {}",
+                adapter_label(ctx.serial.as_deref()),
                 ctx.channel,
                 rate_label(ctx.mode, ctx.bus_hz)
             ),
@@ -719,18 +842,111 @@ fn banner(ctx: &Ctx) {
         rows.push(("VCC", parts[4].clone()));
     }
     ui::block(Some("Session"), &rows);
+    #[cfg(debug_assertions)]
+    eprintln!(
+        "[debug] shell::banner: session_rows={} result=shown",
+        rows.len()
+    );
     match Device::enumerate() {
         Ok(list) if !list.is_empty() => {
+            #[cfg(debug_assertions)]
+            eprintln!(
+                "[debug] shell::banner: adapters={} result=enumerated",
+                list.len()
+            );
             println!(
                 "{}",
                 format!("Adapters found: {}", list.len()).bold().cyan()
             );
-            for (index, adapter) in list.iter().enumerate() {
-                println!("  {:>2}. {}", index + 1, ui::serial_hint(&adapter.serial));
-            }
-            // The screen shows tails; the log keeps the full serials.
+            // Keep full discovered serials in the operation log.
             let serials: Vec<&str> = list.iter().map(|a| a.serial.as_str()).collect();
             crate::journal::note(&format!("adapters {}", serials.join(" ")));
+            for (index, adapter) in list.iter().enumerate() {
+                let mut serial = if adapter.serial.is_empty() {
+                    "unavailable".to_string()
+                } else {
+                    adapter.serial.clone()
+                };
+                let mut model = "unavailable".to_string();
+                let mut firmware = "unavailable".to_string();
+                let mut protocol = "unavailable".to_string();
+                let mut uuid = "unavailable".to_string();
+                if adapter.serial.is_empty() && list.len() > 1 {
+                    #[cfg(debug_assertions)]
+                    eprintln!(
+                        "[debug] shell::banner: adapter={} serial=unavailable result=details-skipped",
+                        index + 1
+                    );
+                } else {
+                    let target = (!adapter.serial.is_empty()).then_some(adapter.serial.as_str());
+                    match Device::open(target, ALL_INTERFACES, 3000) {
+                        Ok(device) => {
+                            match device.info(4) {
+                                Ok(info) => {
+                                    if !info.serial.is_empty() {
+                                        serial = info.serial;
+                                    }
+                                    model = crate::model_name(info.model);
+                                    firmware = info.firmware_version.to_string();
+                                    uuid = crate::util::to_hex(&info.uuid);
+                                    #[cfg(debug_assertions)]
+                                    eprintln!(
+                                        "[debug] shell::banner: adapter={} info=result=ok",
+                                        index + 1
+                                    );
+                                }
+                                Err(_error) => {
+                                    #[cfg(debug_assertions)]
+                                    eprintln!(
+                                        "[debug] shell::banner: adapter={} info=result=error error={_error}",
+                                        index + 1
+                                    );
+                                }
+                            }
+                            match device.version(4) {
+                                Ok(version) if version.len() >= 3 => {
+                                    protocol = format!(
+                                        "{}.{}.{} ({})",
+                                        version[0],
+                                        version[1],
+                                        version[2],
+                                        crate::util::to_hex(&version)
+                                    );
+                                }
+                                Ok(_) => {
+                                    #[cfg(debug_assertions)]
+                                    eprintln!(
+                                        "[debug] shell::banner: adapter={} protocol=result=short",
+                                        index + 1
+                                    );
+                                }
+                                Err(_error) => {
+                                    #[cfg(debug_assertions)]
+                                    eprintln!(
+                                        "[debug] shell::banner: adapter={} protocol=result=error error={_error}",
+                                        index + 1
+                                    );
+                                }
+                            }
+                        }
+                        Err(_error) => {
+                            #[cfg(debug_assertions)]
+                            eprintln!(
+                                "[debug] shell::banner: adapter={} open=result=error error={_error}",
+                                index + 1
+                            );
+                        }
+                    }
+                }
+                let rows = [
+                    ("Serial number", serial),
+                    ("Model", model),
+                    ("Firmware version", firmware),
+                    ("Protocol", protocol),
+                    ("UUID", uuid),
+                ];
+                ui::block(Some(&format!("Adapter {}", index + 1)), &rows);
+            }
         }
         Ok(_) => println!(
             "  {}",
@@ -738,20 +954,18 @@ fn banner(ctx: &Ctx) {
         ),
         Err(error) => {
             ui::note(&format!("could not enumerate SI104 adapters: {error}"));
-            println!(
-                "  {}",
-                "adapter discovery failed; check USB access, then run `list`".yellow()
-            );
+            // A missing libusb has a next step of its own.
+            let next = crate::util::missing_library_help(&error)
+                .unwrap_or("adapter discovery failed; check USB access, then run `list`");
+            println!("  {}", next.yellow());
         }
     }
-    println!("Type `help quickstart` for examples, or `help` for grouped commands.");
     // Without a terminal on stdin there is no prompt to edit at: a pipe,
     // or Git Bash's mintty, which gives a native program no console.
-    if std::io::stdin().is_terminal() {
-        println!("Tab completes; Up/Down recall history; Ctrl+R searches; `exit` quits.");
-    } else {
+    if !std::io::stdin().is_terminal() {
         println!("stdin is not a terminal: no prompt, completion or history; lines run as typed, `exit` quits.");
     }
+    println!();
 }
 
 /// The prompt shows what unqualified commands will act on. rustyline needs
@@ -807,6 +1021,16 @@ fn refresh_role(ctx: &mut Ctx) {
         .map(|raw| raw[0] == 1 && raw[3] != 0);
 }
 
+/// The device a finished `scan` selects for the session: the one that
+/// answered, and only while no device was chosen yet, so that a scan never
+/// moves a choice made with `addr`.
+fn scan_selects(found: &[u8], chosen: bool) -> Option<u8> {
+    match (chosen, found) {
+        (false, [only]) => Some(*only),
+        _ => None,
+    }
+}
+
 /// Commands that can change the prompt's role without changing its target.
 fn may_change_session_role(line: &str) -> bool {
     let first = line.split_whitespace().next();
@@ -814,7 +1038,7 @@ fn may_change_session_role(line: &str) -> bool {
     if first == Some("source") {
         return true;
     }
-    if !matches!(first, Some("slave" | "recover" | "adapter")) {
+    if !matches!(first, Some("map" | "slave" | "reset" | "abort" | "adapter")) {
         return false;
     }
     let Ok(parts) = split_command_line(line) else {
@@ -829,26 +1053,75 @@ fn may_change_session_role(line: &str) -> bool {
     let args = std::iter::once("si104").chain(parts.iter().map(String::as_str));
     matches!(
         Cli::try_parse_from(args).ok().and_then(|cli| cli.command),
-        Some(Commands::Slave { .. } | Commands::I2cControl { .. })
+        Some(
+            Commands::Map { .. }
+                | Commands::Slave { .. }
+                | Commands::I2cReset { .. }
+                | Commands::I2cAbort { .. }
+        )
     )
 }
 
-fn dispatch(parts: &[&str], ctx: &Ctx) {
-    let parts: Vec<&str> = match parts.first() {
-        Some(&"slave") => slave_args(parts).unwrap_or_else(|| parts.to_vec()),
-        _ => parts.to_vec(),
-    };
+fn dispatch(parts: &[&str], ctx: &mut Ctx) {
     let args = std::iter::once("si104").chain(parts.iter().copied());
     match Cli::try_parse_from(args) {
         Ok(cli) => {
-            if crate::session_only(&cli).is_some() {
+            if crate::session_only(&cli, ctx.json || cli.json).is_some() {
                 return;
             }
+            let loaded_map = match cli.command.as_ref() {
+                Some(Commands::Map { file }) => match crate::regmap::RegMap::load(file) {
+                    Ok(map) => Some(map),
+                    Err(message) => {
+                        ui::report_error("argument", &message, 2, &[], ctx.json || cli.json);
+                        crate::journal::exit(2);
+                        return;
+                    }
+                },
+                _ => None,
+            };
+            let serial = cli.serial.clone().or_else(|| ctx.serial.clone());
+            let serial = if loaded_map.is_some() && serial.is_none() {
+                match Device::open(None, ALL_INTERFACES, 3000).and_then(|device| device.info(4)) {
+                    Ok(info) if !info.serial.is_empty() => {
+                        #[cfg(debug_assertions)]
+                        eprintln!(
+                            "[debug] shell::dispatch: map adapter={} result=identified",
+                            ui::serial_hint(&info.serial)
+                        );
+                        Some(info.serial)
+                    }
+                    result => {
+                        let message = match result {
+                            Ok(_) => "adapter serial is unavailable; select an adapter before loading a map".to_string(),
+                            Err(error) => format!("cannot identify adapter before loading a map: {error}"),
+                        };
+                        ui::report_error("device", &message, 1, &[], ctx.json || cli.json);
+                        crate::journal::exit(1);
+                        return;
+                    }
+                }
+            } else {
+                serial
+            };
+            let affected_channel = match cli.command.as_ref() {
+                Some(Commands::Map { .. }) => loaded_map.as_ref().map(|map| map.slave.channel),
+                Some(Commands::Slave { channel, .. } | Commands::I2cReset { channel }) => {
+                    Some(channel.unwrap_or(ctx.channel))
+                }
+                _ => None,
+            };
+            let invalidate_map = ctx
+                .active_regmap
+                .as_ref()
+                .is_some_and(|active| affected_channel == Some(active.map.slave.channel));
             // A `--serial` on the command line wins over the shell's.
-            let ctx = Ctx {
-                serial: cli.serial.or_else(|| ctx.serial.clone()),
+            let run_ctx = Ctx {
+                serial: serial.clone(),
+                pending_regmap: loaded_map.clone(),
                 ..ctx.clone()
             };
+            let was_scan = matches!(cli.command.as_ref(), Some(Commands::Scan { .. }));
             match cli.command {
                 // Completion scripts are for an external shell; in here they
                 // would only scroll the session away.
@@ -862,9 +1135,46 @@ fn dispatch(parts: &[&str], ctx: &Ctx) {
                 }
                 // A failed command must not take the shell down.
                 Some(cmd) => {
-                    let code = crate::run_reported(cmd, &ctx, ctx.json || cli.json);
+                    let code = crate::run_reported(cmd, &run_ctx, run_ctx.json || cli.json);
+                    if invalidate_map {
+                        #[cfg(debug_assertions)]
+                        eprintln!(
+                            "[debug] shell::dispatch: mapped slave changed result=invalidated"
+                        );
+                        ctx.active_regmap = None;
+                    }
                     if code != 0 {
                         crate::journal::exit(code);
+                    } else if let Some(map) = loaded_map {
+                        ctx.serial = serial.clone();
+                        ctx.serial_override = Some(serial.clone());
+                        ctx.addr = Some(u64::from(map.slave.address));
+                        #[cfg(debug_assertions)]
+                        eprintln!(
+                            "[debug] shell::dispatch: map={} address=0x{:02X} master={} result=active",
+                            map.path.display(),
+                            map.slave.address,
+                            ctx.channel
+                        );
+                        ctx.active_regmap = Some(crate::regmap::ActiveRegMap {
+                            map,
+                            master_channel: ctx.channel,
+                            serial,
+                        });
+                    } else if was_scan {
+                        // A scan that found one device selects it, unless
+                        // one was chosen before.
+                        if let Some(address) = scan_selects(&crate::last_scan(), ctx.addr.is_some())
+                        {
+                            #[cfg(debug_assertions)]
+                            eprintln!(
+                                "[debug] shell::dispatch: scan found one device 0x{address:02X} result=selected"
+                            );
+                            ctx.addr = Some(u64::from(address));
+                            if !(run_ctx.json || cli.json) {
+                                println!("addr = 0x{address:02X}  (the one device that answered)");
+                            }
+                        }
                     }
                 }
                 // Options alone (`--serial X`) select nothing here.
@@ -872,7 +1182,8 @@ fn dispatch(parts: &[&str], ctx: &Ctx) {
             }
         }
         Err(e) => {
-            crate::clap_failure(e, parts.first().copied(), true);
+            let json_output = ctx.json || parts.contains(&"--json");
+            crate::clap_failure(e, parts.first().copied(), true, json_output);
         }
     }
 }
@@ -936,7 +1247,7 @@ fn select_adapter<'a>(list: &'a [UsbInfo], choice: &str) -> Option<&'a UsbInfo> 
 }
 
 /// The rate as the session lines show it.
-fn rate_label(mode: u8, bus_hz: u32) -> String {
+pub(crate) fn rate_label(mode: u8, bus_hz: u32) -> String {
     match mode {
         0 => "100 kHz".into(),
         1 => "400 kHz".into(),
@@ -1020,9 +1331,15 @@ fn addr_command(parts: &[&str], ctx: &mut Ctx) {
             Ok(address) if address <= 0x7F => {
                 ctx.addr = Some(address);
                 println!("addr = {address:#04x}");
+                // `42` is 0x2A: datasheets give I2C addresses in hex.
+                if let Some(hint) = crate::util::decimal_address_hint(value, address) {
+                    #[cfg(debug_assertions)]
+                    eprintln!("[debug] shell::addr: typed={value} result=decimal-hinted");
+                    ui::hint(&hint);
+                }
             }
             Ok(address) if address <= 0x3FF => ui::error(&format!(
-                "{address:#04x} needs 10-bit addressing; this shell session is 7-bit (run the one-shot `si104 read --address {address:#x} --addr10` for that)"
+                "{address:#04x} needs 10-bit addressing; this shell session is 7-bit (run the one-shot `si104 read --addr {address:#x} --addr10` for that)"
             )),
             _ => ui::error("addr must be a device address, 0..0x7f, e.g. `addr 0x45`"),
         },
@@ -1031,115 +1348,57 @@ fn addr_command(parts: &[&str], ctx: &mut Ctx) {
 }
 
 /// Whether the session has a target device address; otherwise says what
-/// the short form takes, since a device address typed after `read` is taken
+/// the positional form takes, since a device address typed after `read` is taken
 /// for a register, and how to set one.
 fn has_addr(ctx: &Ctx, form: &str) -> bool {
     let missing = ctx.addr.is_none();
     if missing {
+        #[cfg(debug_assertions)]
+        eprintln!("[debug] shell::has_addr: command={form} result=missing-device-address");
         ui::error(&format!(
-            "{form} takes a register of the session device; no addr is set yet, set the device with `addr 0x50`"
+            "{form} has no target address selected; run `scan` first (if several devices answer, choose one with `addr ADDRESS`)"
         ));
     }
     !missing
 }
 
-/// Shell shorthand for `slave`: positionals in place of the one-shot flags,
-/// so `slave configure 0x42`, `slave write cafebabe`, `slave read 4`,
-/// `slave push cafe` and `slave pop 4` read like the other short forms.
-/// Lines that start with a flag pass through untouched for clap to parse.
-/// The short forms of the shell as the options they stand for: `read 0x20
-/// 4` is `read --reg 0x20 --size 4`, `slave read 4` is `slave --action
-/// read --size 4`. Anything else is given back as it is.
-pub fn short_form<'a>(parts: &'a [&'a str]) -> Vec<&'a str> {
-    match parts.first() {
-        Some(&"read") => register_args(parts, "--size").unwrap_or_else(|| parts.to_vec()),
-        Some(&"slave") => slave_args(parts).unwrap_or_else(|| parts.to_vec()),
-        _ => parts.to_vec(),
-    }
-}
-
-fn slave_args<'a>(parts: &'a [&'a str]) -> Option<Vec<&'a str>> {
-    let [command, action, tail @ ..] = parts else {
-        return None;
-    };
-    if action.starts_with("--") {
-        return None;
-    }
-    let (value_option, takes_value) = match *action {
-        "configure" => ("--addr", true),
-        "write" | "push" => ("--data", true),
-        "read" | "pop" => ("--size", false),
-        _ => return None,
-    };
-    let mut args = vec![*command, "--action", *action];
-    if takes_value {
-        let value = tail.first()?;
-        if value.starts_with("--") {
-            return None;
-        }
-        args.extend([value_option, *value]);
-        args.extend_from_slice(&tail[1..]);
-    } else if let Some(size) = tail.first().filter(|value| !value.starts_with("--")) {
-        args.extend(["--size", *size]);
-        args.extend_from_slice(&tail[1..]);
-    } else {
-        args.extend_from_slice(tail);
-    }
-    Some(args)
-}
-
-/// Turn the leading positional values into clap options while keeping any
-/// following options, such as `read 0x20 --size 4`.
-fn register_args<'a>(parts: &'a [&'a str], value_option: &'static str) -> Option<Vec<&'a str>> {
-    let [command, reg, tail @ ..] = parts else {
-        return None;
-    };
-    if reg.starts_with("--") {
-        return None;
-    }
-    let mut args = vec![*command, "--reg", *reg];
-    let mut rest = tail;
-    if let Some((value, remaining)) = rest.split_first() {
-        if !value.starts_with("--") {
-            args.extend([value_option, *value]);
-            rest = remaining;
-        }
-    }
-    args.extend_from_slice(rest);
-    Some(args)
-}
-
 fn has_explicit_address(parts: &[&str]) -> bool {
     parts
         .iter()
-        .any(|part| *part == "--address" || part.starts_with("--address="))
+        .any(|part| *part == "--addr" || part.starts_with("--addr="))
 }
 
-/// `read REG [SIZE]` and `write REG DATA`: the short forms of the register
-/// commands, with the address coming from the session or `--address`.
-fn read_command(parts: &[&str], ctx: &Ctx) {
+/// `read REG [SIZE]` and `write REG DATA...`, with the target from the session
+/// or `--addr`.
+fn read_command(parts: &[&str], ctx: &mut Ctx) {
     if parts.len() == 1 {
         return ui::error("usage: read REG [SIZE]");
     }
-    let Some(args) = register_args(parts, "--size") else {
+    if parts[1].starts_with("--") {
         return dispatch(parts, ctx);
-    };
-    if ctx.addr.is_some() || has_explicit_address(&args) {
-        dispatch(&args, ctx);
+    }
+    let has_address = ctx.addr.is_some() || has_explicit_address(parts);
+    #[cfg(debug_assertions)]
+    eprintln!("[debug] shell::read_command: args={parts:?} has_address={has_address}");
+    if has_address {
+        dispatch(parts, ctx);
     } else {
         has_addr(ctx, "read");
     }
 }
 
-fn write_command(parts: &[&str], ctx: &Ctx) {
+fn write_command(parts: &[&str], ctx: &mut Ctx) {
     if parts.len() == 1 || (parts.len() == 2 && !parts[1].starts_with("--")) {
-        return ui::error("usage: write REG DATA");
+        return ui::error("usage: write REG DATA...");
     }
-    let Some(args) = register_args(parts, "--data") else {
+    if parts.len() > 1 && parts[1].starts_with("--") {
         return dispatch(parts, ctx);
-    };
-    if ctx.addr.is_some() || has_explicit_address(&args) {
-        dispatch(&args, ctx);
+    }
+    let has_address = ctx.addr.is_some() || has_explicit_address(parts);
+    #[cfg(debug_assertions)]
+    eprintln!("[debug] shell::write_command: args={parts:?} has_address={has_address}");
+    if has_address {
+        dispatch(parts, ctx);
     } else {
         has_addr(ctx, "write");
     }
@@ -1151,9 +1410,15 @@ fn adapter_command(parts: &[&str], ctx: &mut Ctx) {
         return;
     }
     if parts.get(1) == Some(&"auto") {
+        #[cfg(debug_assertions)]
+        eprintln!("[debug] adapter_command: target=auto map=invalidated");
         ctx.serial_override = Some(None);
         ctx.serial = None;
+        let had_map = ctx.active_regmap.take().is_some();
         println!("adapter target = {}", adapter_label(ctx.serial.as_deref()));
+        if had_map {
+            ui::note("register map inactive; run `map FILE` to restore access checks");
+        }
         return;
     }
     let list = match Device::enumerate() {
@@ -1172,14 +1437,23 @@ fn adapter_command(parts: &[&str], ctx: &mut Ctx) {
             ));
             return;
         };
+        #[cfg(debug_assertions)]
+        eprintln!(
+            "[debug] adapter_command: target={} map=invalidated",
+            ui::serial_hint(&adapter.serial)
+        );
         ctx.serial_override = Some(Some(adapter.serial.clone()));
         ctx.serial = Some(adapter.serial.clone());
+        let had_map = ctx.active_regmap.take().is_some();
         println!(
             "adapter selected: {}  bus {} device {}",
             ui::serial_hint(&adapter.serial),
             adapter.bus,
             adapter.address
         );
+        if had_map {
+            ui::note("register map inactive; run `map FILE` to restore access checks");
+        }
         return;
     }
     println!("adapter target = {}", adapter_label(ctx.serial.as_deref()));
@@ -1210,26 +1484,45 @@ fn adapter_label(serial: Option<&str>) -> String {
     serial.map_or_else(|| "auto (first available)".to_string(), ui::serial_hint)
 }
 
-/// `channel=..  rate=..  adapter=..` for a session or for one profile.
-fn settings_line(channel: u32, mode: u8, bus_hz: u32, serial: Option<&str>) -> String {
+/// `channel=..  rate=..  adapter=..` for a session or for one profile,
+/// with `addr=..` when a device is named.
+fn settings_line(
+    channel: u32,
+    mode: u8,
+    bus_hz: u32,
+    serial: Option<&str>,
+    address: Option<u32>,
+) -> String {
     format!(
-        "channel={channel}  rate={}  adapter={}",
+        "channel={channel}  rate={}{}  adapter={}",
         rate_label(mode, bus_hz),
+        address.map_or_else(String::new, |address| format!("  addr=0x{address:02X}")),
         adapter_label(serial)
     )
 }
 
 fn print_profile(ctx: &Ctx) {
-    println!(
+    #[cfg(debug_assertions)]
+    eprintln!(
+        "[debug] shell::print_profile: profile={} channel={} result=start",
+        ctx.profile.as_deref().unwrap_or("none"),
+        ctx.channel
+    );
+    ui::result_line(&format!(
         "profile = {}: {}",
         ctx.profile.as_deref().unwrap_or("(none)"),
-        settings_line(ctx.channel, ctx.mode, ctx.bus_hz, ctx.serial.as_deref())
-    );
+        settings_line(
+            ctx.channel,
+            ctx.mode,
+            ctx.bus_hz,
+            ctx.serial.as_deref(),
+            ctx.addr.map(|addr| addr as u32)
+        )
+    ));
 }
 
 /// Switch the session to a profile, or to the settings outside `[profiles]`
-/// (`None`). An adapter chosen by hand is kept: `--serial` at startup, or
-/// `adapter` in the shell, `adapter auto` included.
+/// (`None`). An adapter selected for this session is kept.
 fn apply_profile(
     ctx: &mut Ctx,
     name: Option<&str>,
@@ -1244,6 +1537,21 @@ fn apply_profile(
         .serial_override
         .clone()
         .unwrap_or_else(|| settings.serial.clone());
+    // The profile's device replaces one chosen before, as its channel does;
+    // a loaded map keeps its own address.
+    ctx.addr = settings.address.map(u64::from).or_else(|| {
+        ctx.active_regmap
+            .as_ref()
+            .map(|active| u64::from(active.map.slave.address))
+    });
+    #[cfg(debug_assertions)]
+    eprintln!(
+        "[debug] shell::apply_profile: profile={} channel={} addr={} result=applied",
+        ctx.profile.as_deref().unwrap_or("none"),
+        ctx.channel,
+        ctx.addr
+            .map_or("-".to_string(), |addr| format!("{addr:#04x}"))
+    );
     Ok(settings)
 }
 
@@ -1260,9 +1568,9 @@ fn profile_command(parts: &[&str], ctx: &mut Ctx, config: &crate::config::Config
         None => {
             print_profile(ctx);
             if config.profiles.is_empty() {
-                ui::hint(
-                    "no profiles are configured; define them as [profiles.<name>] sections in si104.toml",
-                );
+                #[cfg(debug_assertions)]
+                eprintln!("[debug] profile_command: profiles=0 result=hint");
+                ui::hint("no profiles; add [profiles.NAME] to si104.toml");
                 return;
             }
             let width = config.profiles.keys().map(String::len).max().unwrap_or(0) + 2;
@@ -1276,15 +1584,16 @@ fn profile_command(parts: &[&str], ctx: &mut Ctx, config: &crate::config::Config
                 } else {
                     ' '
                 };
-                println!(
+                ui::result_line(&format!(
                     "  {marker} {name:<width$}{}",
                     settings_line(
                         settings.channel,
                         settings.mode,
                         settings.bus_hz,
-                        settings.serial.as_deref()
+                        settings.serial.as_deref(),
+                        settings.address
                     )
-                );
+                ));
             }
             println!("Use `profile NAME` to switch, or `profile none` for the settings outside [profiles].");
             return;
@@ -1295,7 +1604,7 @@ fn profile_command(parts: &[&str], ctx: &mut Ctx, config: &crate::config::Config
             print_profile(ctx);
             if settings.serial != ctx.serial {
                 ui::note(&format!(
-                    "adapter {} was selected by hand and is kept",
+                    "adapter {} stays selected for this session",
                     adapter_label(ctx.serial.as_deref())
                 ));
             }
@@ -1355,6 +1664,13 @@ fn builtin(line: &str, ctx: &mut Ctx, config: &crate::config::Config) -> bool {
                 ui::error("usage: help quickstart");
             }
         }
+        // `help <command>` goes through clap; an option-looking word is not
+        // a topic, and clap would answer in the one-shot CLI's words.
+        Some("help") if parts.get(1).is_some_and(|word| word.starts_with('-')) => {
+            ui::error(
+                "help takes a command name (no options), e.g. `help read`; plain `help` lists the commands",
+            );
+        }
         // The loop that reads the lines clears the screen; a script has none.
         Some("clear") if parts.len() == 1 => {}
         Some("clear") => ui::error("usage: clear"),
@@ -1367,17 +1683,21 @@ fn builtin(line: &str, ctx: &mut Ctx, config: &crate::config::Config) -> bool {
         Some("sleep") => crate::script::sleep(&parts),
         Some("read") => read_command(&parts, ctx),
         Some("write") => write_command(&parts, ctx),
-        Some("channel") => match parts.as_slice() {
-            [_] => println!("channel = {}", ctx.channel),
-            [_, value] => match value.parse::<u32>() {
-                Ok(channel) if channel <= 3 => {
-                    ctx.channel = channel;
-                    println!("channel = {channel}");
-                }
-                _ => ui::error("channel must be 0..3"),
-            },
-            _ => ui::error("usage: channel [0-3]"),
-        },
+        Some("ch") => {
+            #[cfg(debug_assertions)]
+            eprintln!("[debug] shell::dispatch: command=ch args={parts:?} result=start");
+            match parts.as_slice() {
+                [_] => println!("ch = {}", ctx.channel),
+                [_, value] => match value.parse::<u32>() {
+                    Ok(channel) if channel <= 3 => {
+                        ctx.channel = channel;
+                        println!("ch = {channel}");
+                    }
+                    _ => ui::error("channel must be 0..3"),
+                },
+                _ => ui::error("usage: ch [0-3]"),
+            }
+        }
         Some(_) => dispatch(&parts, ctx),
         None => {}
     }
@@ -1465,7 +1785,12 @@ pub fn repl(mut ctx: Ctx, config: crate::config::Config, keep_history: bool) -> 
     let piped = !std::io::stdin().is_terminal();
     loop {
         let (plain, styled) = prompt(&ctx);
-        let line = match rl.readline(&(plain.as_str(), styled.as_str())) {
+        let display_prompt = if piped {
+            ("", "")
+        } else {
+            (plain.as_str(), styled.as_str())
+        };
+        let line = match rl.readline(&display_prompt) {
             Ok(line) => line,
             Err(ReadlineError::Interrupted) => {
                 eprintln!("^C");
@@ -1561,68 +1886,98 @@ mod tests {
     #[test]
     fn quoted_arguments_reach_clap_as_one_value() {
         assert_eq!(
-            split_command_line("i2c --tx \"aa bb\" --address 0x42").unwrap(),
-            ["i2c", "--tx", "aa bb", "--address", "0x42"]
+            split_command_line("i2c --tx \"aa bb\" --addr 0x42").unwrap(),
+            ["i2c", "--tx", "aa bb", "--addr", "0x42"]
         );
         assert_eq!(
-            split_command_line("raw --payload 'aa bb'").unwrap()[2],
+            split_command_line("raw 4 0x1C 'aa bb'").unwrap()[3],
             "aa bb"
         );
         assert!(split_command_line("i2c --tx \"aa bb").is_err());
     }
 
     #[test]
-    fn register_short_forms_accept_following_options() {
-        let read = register_args(
-            &["read", "0x20", "--size", "4", "--address", "0x45"],
-            "--size",
-        )
-        .unwrap();
-        assert_eq!(
-            read,
-            ["read", "--reg", "0x20", "--size", "4", "--address", "0x45"]
-        );
-        assert!(has_explicit_address(&read));
-        assert!(Cli::try_parse_from(std::iter::once("si104").chain(read)).is_ok());
+    fn register_commands_use_positionals_and_keep_options() {
+        let default_read =
+            Cli::try_parse_from(["si104", "read", "0x20", "--addr", "0x45"]).unwrap();
+        assert!(matches!(
+            default_read.command,
+            Some(Commands::ReadRegs { size: 1, .. })
+        ));
 
-        let write = register_args(
-            &["write", "0x20", "aabb", "--rate", "400k", "--address=0x45"],
-            "--data",
-        )
+        let read = Cli::try_parse_from(["si104", "read", "0x20", "4", "--addr", "0x45", "--reg16"])
+            .unwrap();
+        assert!(matches!(
+            read.command,
+            Some(Commands::ReadRegs { ref reg, size: 4, .. }) if reg == "0x20"
+        ));
+
+        let write = Cli::try_parse_from([
+            "si104",
+            "write",
+            "0x20",
+            "aabb",
+            "--rate",
+            "400k",
+            "--addr=0x45",
+        ])
         .unwrap();
-        assert_eq!(
-            write,
-            [
-                "write",
-                "--reg",
-                "0x20",
-                "--data",
-                "aabb",
-                "--rate",
-                "400k",
-                "--address=0x45"
-            ]
+        assert!(matches!(
+            write.command,
+            Some(Commands::WriteRegs { ref reg, ref data, .. }) if reg == "0x20" && data.len() == 1 && data[0] == "aabb"
+        ));
+        let split_write =
+            Cli::try_parse_from(["si104", "write", "0x20", "ca", "fe", "ba", "be"]).unwrap();
+        assert!(matches!(
+            split_write.command,
+            Some(Commands::WriteRegs { ref data, .. })
+                if data.len() == 4 && data[0] == "ca" && data[1] == "fe" && data[2] == "ba" && data[3] == "be"
+        ));
+        assert!(Cli::try_parse_from(["si104", "i2c", "--addr", "0x45", "--rx", "1"]).is_ok());
+        assert!(Cli::try_parse_from(["si104", "read", "0x20", "--address", "0x45"]).is_err());
+        assert!(
+            Cli::try_parse_from(["si104", "write", "0x20", "aa", "--address", "0x45"]).is_err()
         );
-        assert!(has_explicit_address(&write));
-        assert!(Cli::try_parse_from(std::iter::once("si104").chain(write)).is_ok());
-        assert!(register_args(&["read", "--reg", "0x20"], "--size").is_none());
+        assert!(Cli::try_parse_from(["si104", "i2c", "--address", "0x45", "--rx", "1"]).is_err());
+        assert!(Cli::try_parse_from(["si104", "read", "--reg", "0x20"]).is_err());
+        assert!(Cli::try_parse_from(["si104", "write", "--reg", "0x20", "--data", "aa"]).is_err());
+    }
+
+    #[test]
+    fn a_scan_selects_a_device_only_when_exactly_one_answered_and_none_was_chosen() {
+        assert_eq!(scan_selects(&[0x42], false), Some(0x42));
+        // A choice made with `addr` is not moved by a later scan.
+        assert_eq!(scan_selects(&[0x42], true), None);
+        assert_eq!(scan_selects(&[], false), None);
+        // Two devices: which one is not for the scan to say.
+        assert_eq!(scan_selects(&[0x42, 0x50], false), None);
     }
 
     #[test]
     fn only_role_changing_commands_need_an_extra_status_query() {
         assert!(!may_change_session_role("help"));
         assert!(!may_change_session_role("scan"));
-        assert!(!may_change_session_role("slave --action invalid"));
-        assert!(may_change_session_role(
-            "slave --channel 2 --action configure --addr 0x42"
-        ));
-        assert!(may_change_session_role(
-            "recover --channel 2 --action reset"
-        ));
+        assert!(!may_change_session_role("slave invalid"));
+        assert!(may_change_session_role("slave configure 0x42 --ch 2"));
+        assert!(may_change_session_role("reset --ch 2"));
+        assert!(may_change_session_role("abort --ch 2"));
         assert!(may_change_session_role("adapter auto"));
         assert!(!may_change_session_role("adapter"));
         // Whatever a file's lines did is looked at once it has run.
         assert!(may_change_session_role("source init.si104"));
+    }
+
+    #[test]
+    fn slave_shell_and_cli_share_the_same_positional_values() {
+        for args in [
+            ["si104", "slave", "configure", "0x42"],
+            ["si104", "slave", "write", "cafebabe"],
+            ["si104", "slave", "read", "4"],
+            ["si104", "slave", "push", "aabb"],
+            ["si104", "slave", "pop", "2"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_ok(), "{args:?}");
+        }
     }
 
     /// (replacement start, replacements) for completing at the end of `line`.
@@ -1647,6 +2002,59 @@ mod tests {
     }
 
     #[test]
+    fn completes_map_and_script_paths() {
+        let root = format!(
+            ".si104-complete-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(format!("{root}/map.toml"), "").unwrap();
+        std::fs::write(format!("{root}/my map.toml"), "").unwrap();
+        std::fs::create_dir(format!("{root}/nested")).unwrap();
+        std::fs::write(format!("{root}/nested/setup.si104"), "").unwrap();
+
+        assert_eq!(
+            complete_at_end(&format!("map {root}/ma")),
+            ("map ".len(), vec![format!("{root}/map.toml")])
+        );
+        let absolute = std::env::current_dir().unwrap().join(&root);
+        assert_eq!(
+            complete_at_end(&format!("map \"{}/ma", absolute.display())).1,
+            vec![format!("\"{}/map.toml\"", absolute.display())]
+        );
+        let quoted = format!("\"{root}/my map.toml\"");
+        assert_eq!(
+            complete_at_end(&format!("source {root}/my")).1,
+            vec![quoted.clone()]
+        );
+        assert_eq!(
+            complete_at_end(&format!("source \"{root}/my m")).1,
+            vec![quoted.clone()]
+        );
+        assert_eq!(
+            split_command_line(&format!("source {quoted}")).unwrap()[1],
+            format!("{root}/my map.toml")
+        );
+        assert_eq!(
+            complete_at_end(&format!("map {root}/ne")).1,
+            vec![format!("{root}/nested{}", std::path::MAIN_SEPARATOR)]
+        );
+        assert_eq!(
+            complete_at_end(&format!("map {root}/nested/")).1,
+            vec![format!("{root}/nested/setup.si104")]
+        );
+        assert!(complete_at_end(&format!("source {root}/missing"))
+            .1
+            .is_empty());
+        assert!(complete_at_end("read 0x00").1.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn the_addresses_of_the_last_scan_are_offered() {
         let found = ["0x42".to_string(), "0x45".to_string()];
         let pick = |line: &str| {
@@ -1658,9 +2066,10 @@ mod tests {
         };
         assert_eq!(pick("addr "), vec!["0x42", "0x45"]);
         assert_eq!(pick("addr 0x4"), vec!["0x42", "0x45"]);
-        assert_eq!(pick("read --address="), vec!["0x42", "0x45"]);
-        // Only `--address` takes a device; a register is free-form.
-        assert_eq!(pick("read --reg 0x"), Vec::<String>::new());
+        assert_eq!(pick("read --addr="), vec!["0x42", "0x45"]);
+        assert_eq!(pick("slave configure "), vec!["0x42", "0x45"]);
+        // Only `--addr` takes a device; a register is free-form.
+        assert_eq!(pick("read 0x"), Vec::<String>::new());
         // With nothing scanned yet there is nothing to offer.
         assert_eq!(complete_at_end("addr ").1, Vec::<String>::new());
     }
@@ -1669,7 +2078,7 @@ mod tests {
     fn completes_shell_guides_and_session_values() {
         assert_eq!(complete_at_end("help qu").1, vec!["quickstart"]);
         assert_eq!(complete_at_end("adapter au").1, vec!["auto"]);
-        assert_eq!(complete_at_end("channel ").1, vec!["0", "1", "2", "3"]);
+        assert_eq!(complete_at_end("ch ").1, vec!["0", "1", "2", "3"]);
         assert_eq!(complete_at_end("rate 4").1, vec!["400k"]);
         assert_eq!(complete_at_end("rate ").1, vec!["100k", "1m", "400k"]);
         assert_eq!(complete_at_end("log ").1, vec!["off", "on", "open"]);
@@ -1686,12 +2095,27 @@ mod tests {
             vec!["lab".to_string()]
         );
         // The shell-only words take no options.
-        assert_eq!(complete_at_end("channel --").1, Vec::<String>::new());
+        assert_eq!(complete_at_end("ch --").1, Vec::<String>::new());
         assert_eq!(complete_at_end("rate --").1, Vec::<String>::new());
         // `spi --bits` accepts 1..32; only the long send has a fixed set
         // (offered in text order).
         assert_eq!(complete_at_end("spi --bits=").1, Vec::<String>::new());
         assert_eq!(complete_at_end("spitx --bits=").1, vec!["16", "32", "8"]);
+    }
+
+    #[test]
+    fn the_hidden_i2c_command_is_not_offered_but_still_parses() {
+        // Hidden from line starts and from the help listing…
+        assert!(!names().iter().any(|name| name == "i2c"));
+        assert!(!command_names().iter().any(|(name, _, _)| name == "i2c"));
+        assert_eq!(complete_at_end("i2").1, Vec::<String>::new());
+        assert_eq!(
+            complete_at_end("watch ").1,
+            vec!["read", "scan", "slave", "spi", "spist", "vcc"]
+        );
+        // …yet it runs, and its own options still complete.
+        assert!(Cli::try_parse_from(["si104", "i2c", "--addr", "0x45", "--rx", "1"]).is_ok());
+        assert!(!complete_at_end("i2c --").1.is_empty());
     }
 
     fn test_config() -> crate::config::Config {
@@ -1761,7 +2185,7 @@ mod tests {
     }
 
     #[test]
-    fn addr_word_sets_the_address_the_short_forms_use() {
+    fn addr_word_sets_the_address_for_positional_register_commands() {
         let mut ctx = Ctx::default();
         assert!(!has_addr(&ctx, "read"));
         addr_command(&["addr", "0x45"], &mut ctx);
@@ -1773,28 +2197,6 @@ mod tests {
         // 10-bit-only values are refused in a 7-bit session, address untouched.
         addr_command(&["addr", "0x99"], &mut ctx);
         assert_eq!(ctx.addr, Some(0x45));
-    }
-
-    #[test]
-    fn slave_positionals_translate_to_flags() {
-        assert_eq!(
-            slave_args(&["slave", "configure", "0x42"]).unwrap(),
-            vec!["slave", "--action", "configure", "--addr", "0x42"]
-        );
-        assert_eq!(
-            slave_args(&["slave", "write", "cafebabe"]).unwrap(),
-            vec!["slave", "--action", "write", "--data", "cafebabe"]
-        );
-        assert_eq!(
-            slave_args(&["slave", "read", "4"]).unwrap(),
-            vec!["slave", "--action", "read", "--size", "4"]
-        );
-        assert_eq!(
-            slave_args(&["slave", "pop"]).unwrap(),
-            vec!["slave", "--action", "pop"]
-        );
-        // Flag-style lines pass through untouched.
-        assert!(slave_args(&["slave", "--action", "configure", "--addr", "0x42"]).is_none());
     }
 
     /// (insertable, shown text) of the hint for `line`.
@@ -1821,26 +2223,22 @@ mod tests {
 
     #[test]
     fn completes_long_options_from_clap() {
-        assert_eq!(
-            complete_at_end("scan --ch"),
-            (5, vec!["--channel=".to_string()])
-        );
-        // Sorted by option name, so `--reg` precedes `--reg16` even though
-        // value options complete with a trailing `=`.
-        assert_eq!(complete_at_end("read --reg").1, vec!["--reg=", "--reg16"]);
+        assert_eq!(complete_at_end("scan --ch"), (5, vec!["--ch=".to_string()]));
+        assert_eq!(complete_at_end("read --reg").1, vec!["--reg16"]);
         assert_eq!(complete_at_end("--se"), (0, vec!["--serial=".to_string()]));
     }
 
     #[test]
     fn completes_fixed_values_after_a_value_option() {
         assert_eq!(
-            complete_at_end("slave --action p"),
-            (15, vec!["pop".to_string(), "push".to_string()])
+            complete_at_end("slave p"),
+            (6, vec!["pop".to_string(), "push".to_string()])
         );
+        assert_eq!(complete_at_end("reset ").1, Vec::<String>::new());
         assert_eq!(
-            complete_at_end("slave --slave-mode="),
+            complete_at_end("slave --logic="),
             (
-                19,
+                14,
                 vec![
                     "mailbox".to_string(),
                     "raw".to_string(),
@@ -1848,14 +2246,14 @@ mod tests {
                 ]
             )
         );
-        assert_eq!(
-            complete_at_end("recover --action ").1,
-            vec!["abort", "reset"]
-        );
         // The rate presets, in the order the tuple sort leaves them.
         assert_eq!(
             complete_at_end("scan --rate ").1,
             ["100k", "1m", "400k"].map(String::from).to_vec()
+        );
+        assert_eq!(
+            complete_at_end("raw ").1,
+            ["0", "1", "2", "3", "4", "5"].map(String::from).to_vec()
         );
     }
 
@@ -1866,33 +2264,43 @@ mod tests {
         // for a one-character word.)
         assert_eq!(complete_at_end("read --reg16 x"), (13, vec![]));
         // Addresses are free-form.
-        assert_eq!(complete_at_end("read --address 0x"), (15, vec![]));
+        assert_eq!(complete_at_end("read --addr 0x"), (12, vec![]));
     }
 
     #[test]
     fn hint_offers_the_rest_of_an_unambiguous_word() {
         assert_eq!(hint("sc"), Some((true, "an".to_string())));
         assert_eq!(hint("li"), Some((true, "st".to_string())));
-        assert_eq!(hint("read --addre"), Some((true, "ss=".to_string())));
-        // Several commands start with `s` or `l`; `--addr` and `--reg` are ambiguous.
+        assert_eq!(hint("read --rat"), Some((true, "e=".to_string())));
+        // Several commands start with `s` or `l`; `--addr` is ambiguous.
         assert_eq!(hint("s"), None);
         assert_eq!(hint("l"), None);
         assert_eq!(hint("read --addr"), None);
-        assert_eq!(hint("read --reg"), None);
+        assert_eq!(hint("read --reg"), Some((true, "16".to_string())));
     }
 
     #[test]
     fn hint_explains_a_complete_command() {
         let scan = hint("scan ").expect("scan has a hint");
         assert!(!scan.0, "an explanation is not insertable");
-        assert!(scan.1.starts_with(" Probe 7-bit addresses"), "{}", scan.1);
-        // `read` takes plain arguments in the shell, so no option is called
-        // required.
+        assert!(
+            scan.1
+                .starts_with(" Find I2C devices; the shell selects a single match"),
+            "{}",
+            scan.1
+        );
+        // The synopsis names the required positional register.
         let read = hint("read ").expect("read has a hint").1;
-        assert!(read.contains("`read REG [SIZE]`"), "{read}");
+        assert!(read.starts_with("REG [SIZE]"), "{read}");
         assert!(!read.contains("required"), "{read}");
+        let write = hint("write ").expect("write has a hint").1;
+        assert!(write.starts_with("REG DATA..."), "{write}");
+        let slave = hint("slave ").expect("slave has a hint").1;
+        assert!(!slave.contains("load FILE"), "{slave}");
+        assert!(slave.contains("configure ADDR"), "{slave}");
+        assert!(hint("map ").expect("map has a hint").1.contains("FILE"));
         // No hint while typing arguments or values.
-        assert_eq!(hint("scan --channel "), None);
+        assert_eq!(hint("scan --ch "), None);
         assert_eq!(hint(""), None);
     }
 
@@ -1900,7 +2308,10 @@ mod tests {
     fn highlight_colors_typed_words() {
         // Still typing: left alone.
         assert_eq!(highlight("sc"), "sc");
-        assert_eq!(highlight("scan --ch"), format!("{KNOWN}scan{RESET} --ch"));
+        assert_eq!(
+            highlight("scan --ch"),
+            format!("{KNOWN}scan{RESET} {OPTION}--ch{RESET}")
+        );
         assert_eq!(highlight("scan "), format!("{KNOWN}scan{RESET} "));
         assert_eq!(highlight("scna "), format!("{UNKNOWN}scna{RESET} "));
         assert_eq!(
@@ -1908,8 +2319,8 @@ mod tests {
             format!("{KNOWN}scan{RESET} {UNKNOWN}--chanel{RESET} 0 ")
         );
         assert_eq!(
-            highlight("scan --channel=9 "),
-            format!("{KNOWN}scan{RESET} {OPTION}--channel=9{RESET} ")
+            highlight("scan --ch=9 "),
+            format!("{KNOWN}scan{RESET} {OPTION}--ch=9{RESET} ")
         );
         // Options before the command are the top-level ones, not commands.
         assert_eq!(
@@ -1930,11 +2341,14 @@ mod tests {
         );
         // A shell-only word takes no options, so an option after it is unknown.
         assert_eq!(
-            highlight("channel --bogus 2 "),
-            format!("{KNOWN}channel{RESET} {UNKNOWN}--bogus{RESET} 2 ")
+            highlight("ch --bogus 2 "),
+            format!("{KNOWN}ch{RESET} {UNKNOWN}--bogus{RESET} 2 ")
         );
         // Whitespace other than a space separates words too.
-        assert_eq!(highlight("scan\t--ch"), format!("{KNOWN}scan{RESET}\t--ch"));
+        assert_eq!(
+            highlight("scan\t--ch"),
+            format!("{KNOWN}scan{RESET}\t{OPTION}--ch{RESET}")
+        );
     }
 
     #[test]
