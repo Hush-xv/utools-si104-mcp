@@ -45,15 +45,19 @@ fn firmware_status_meaning(status: u16) -> &'static str {
     }
 }
 
-/// Parse hex bytes: "aabb", "0xAABB", bytes separated by spaces. The prefix
-/// may appear once; a doubled one is a typo (parity with server.py).
+/// Parse hex bytes: "aabb", "0xAABB", bytes separated by spaces. Each
+/// space-separated group may carry one `0x` prefix, as people write after
+/// `--addr 0x45`: `0xca 0xfe`. A doubled one is a typo (parity with
+/// server.py).
 pub fn parse_hex(s: &str) -> Result<Vec<u8>, String> {
-    let trimmed = s.trim();
-    let body = trimmed
-        .get(..2)
-        .filter(|prefix| prefix.eq_ignore_ascii_case("0x"))
-        .map_or(trimmed, |_| &trimmed[2..]);
-    let cleaned: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+    let mut cleaned = String::new();
+    for group in s.split_whitespace() {
+        let digits = group
+            .get(..2)
+            .filter(|prefix| prefix.eq_ignore_ascii_case("0x"))
+            .map_or(group, |_| &group[2..]);
+        cleaned.push_str(digits);
+    }
     if cleaned.is_empty() {
         return Ok(Vec::new());
     }
@@ -88,6 +92,12 @@ pub fn parse_int(s: &str) -> Result<u64, String> {
         return Err(format!("bad number: {s:?}"));
     }
     u64::from_str_radix(digits, radix).map_err(|_| format!("bad number: {s:?}"))
+}
+
+/// A count as people type it after an address in hex: `4` or `0x04`. Fits
+/// in a u32.
+pub fn parse_count(s: &str) -> Result<u32, String> {
+    u32::try_from(parse_int(s)?).map_err(|_| format!("number is too large: {s:?}"))
 }
 
 /// Parse a rate in Hz with an optional `k` / `m` suffix: "250000", "100k",
@@ -162,10 +172,52 @@ pub fn parse_duration(value: &str) -> Result<Duration, String> {
         .ok_or_else(|| format!("a duration is at most {MAX_DURATION_MS}ms (a day)"))
 }
 
+const TIMEOUT_HELP: &str =
+    "a timeout is a number of milliseconds, or says so: `500ms`, `2s` or `1.5s`";
+
+/// A timeout as people write it: a bare number is milliseconds; `500ms`
+/// and `2s` say so, as `--interval` and `sleep` do.
+pub fn parse_timeout_ms(value: &str) -> Result<u32, String> {
+    let text = value.trim();
+    if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) {
+        return text.parse().map_err(|_| "timeout is too large".to_string());
+    }
+    // A day at most, so the milliseconds fit.
+    Ok(parse_duration(text)
+        .map_err(|_| TIMEOUT_HELP.to_string())?
+        .as_millis() as u32)
+}
+
+/// `--timeout` of the I2C commands: 0..60000 ms, 0 being the firmware's
+/// default, which is all the SDK takes.
+pub fn parse_i2c_timeout(value: &str) -> Result<u16, String> {
+    let ms = parse_timeout_ms(value)?;
+    u16::try_from(ms)
+        .ok()
+        .filter(|ms| *ms <= 60_000)
+        .ok_or_else(|| format!("timeout must be 0..60000 ms, got {value:?}"))
+}
+
+/// One line of help when the USB library itself is missing.
+const LIBUSB_HELP: &str = "libusb could not be loaded: set SI104_LIBUSB to the libusb-1.0 library (on macOS the libusb-1.0.dylib shipped with the SDK; on Windows libusb-1.0.dll goes next to si104.exe; on Linux install the libusb-1.0 package)";
+
+/// What to add when the SDK could not load libusb; `None` for any other
+/// error.
+pub fn missing_library_help(e: &Error) -> Option<&'static str> {
+    e.message
+        .contains("cannot load libusb")
+        .then_some(LIBUSB_HELP)
+}
+
 /// Print a device error with the verified semantics from the MCP server:
 /// NO_POWER hint (fw=11), bus timeout hint (fw=8), completion_unknown
 /// warning, and the official meaning of the unified code.
 pub fn report_device_error(e: &Error, context: &str) {
+    #[cfg(debug_assertions)]
+    eprintln!(
+        "[debug] util::report_device_error: context={context} code={} backend_code={} firmware_status={} completion_unknown={}",
+        e.code, e.backend_code, e.firmware_status, e.completion_unknown
+    );
     let codes = [
         ("code", format!("{} ({})", e.code, code_meaning(e.code))),
         ("backend", e.backend_code.to_string()),
@@ -184,15 +236,26 @@ pub fn report_device_error(e: &Error, context: &str) {
         ("completion_unknown", e.completion_unknown.to_string()),
     ];
     ui::error_report(&format!("[{context}] {}", e.message), &codes);
+    ui::device_error_codes(
+        e.code,
+        e.backend_code,
+        e.firmware_status,
+        e.completion_unknown,
+    );
     crate::journal::result(&ui::kv(&codes));
     match e.firmware_status {
         11 => ui::hint("NO_POWER - enable the shared VCC output first: si104 vcc --on"),
         8 => ui::hint(
             "bus timeout - check wiring; a slave channel holding the bus is cleared by \
-             `recover --channel N --action reset`",
+             `reset --ch N`",
         ),
         7 => ui::hint("the target did not ACK or the bus errored - check the address and wiring"),
         _ => {}
+    }
+    if let Some(help) = missing_library_help(e) {
+        #[cfg(debug_assertions)]
+        eprintln!("[debug] util::report_device_error: result=libusb-missing-hinted");
+        ui::hint(help);
     }
     if e.completion_unknown {
         ui::note(
@@ -245,6 +308,13 @@ fn open_error_text(e: &Error, serial: Option<&str>) -> Option<(String, Option<St
 
 /// Opening the adapter failed.
 pub fn report_open_error(e: &Error, serial: Option<&str>) {
+    #[cfg(debug_assertions)]
+    eprintln!(
+        "[debug] util::report_open_error: serial={} code={} backend_code={}",
+        serial.unwrap_or("auto"),
+        e.code,
+        e.backend_code
+    );
     match open_error_text(e, serial) {
         Some((message, help)) => {
             ui::error(&message);
@@ -259,6 +329,12 @@ pub fn report_open_error(e: &Error, serial: Option<&str>) {
     if (e.code == -2 && serial.is_none()) || e.backend_code == -3 {
         print_setup_hints();
     }
+    ui::device_error_codes(
+        e.code,
+        e.backend_code,
+        e.firmware_status,
+        e.completion_unknown,
+    );
 }
 
 /// Shown when no adapter could be detected, as probe-rs does: only on Linux,
@@ -312,12 +388,26 @@ pub fn address_hint(address: u64, addr10: bool) -> Option<String> {
     if (0x10..=0xEF).contains(&address) {
         let seven = address >> 1;
         return Some(format!(
-            "--address takes the 7-bit address: if {address:#04x} is the 8-bit form a datasheet lists, use {seven:#04x} ({:#04x} W, {:#04x} R); otherwise {ten_bit}",
+            "--addr takes the 7-bit address: if {address:#04x} is the 8-bit form a datasheet lists, use {seven:#04x} ({:#04x} W, {:#04x} R); otherwise {ten_bit}",
             seven << 1,
             seven << 1 | 1
         ));
     }
     Some(ten_bit.to_string())
+}
+
+/// The way out of an address typed as a bare decimal: `42` is 0x2A, where
+/// datasheets give I2C addresses in hex. `None` for one typed in hex, and
+/// below 10, where the two readings are the same digits.
+pub fn decimal_address_hint(typed: &str, address: u64) -> Option<String> {
+    let typed = typed.trim();
+    let in_hex = typed.starts_with("0x") || typed.starts_with("0X");
+    if in_hex || !(10..=0x3FF).contains(&address) {
+        return None;
+    }
+    Some(format!(
+        "the address was read as decimal {address}, which is 0x{address:02X}; datasheets give I2C addresses in hex, so 0x{typed} may be what you meant"
+    ))
 }
 
 /// An I/O error in English. The OS gives its message in the system
@@ -340,13 +430,18 @@ pub fn io_reason(error: &std::io::Error) -> String {
     }
 }
 
+/// Whether a channel's status says it is an initialized slave.
+pub fn channel_is_slave(raw: &[u8]) -> bool {
+    raw.len() >= 32 && raw[0] == 1 && raw[3] != 0
+}
+
 /// `master`, or `slave 0x42` for an initialized slave: what the master
 /// commands care about, since they take any other channel as a master.
 pub fn channel_summary(raw: &[u8]) -> Result<String, String> {
     if raw.len() < 32 {
         return Err(short_reply("status", raw));
     }
-    if raw[0] == 1 && raw[3] != 0 {
+    if channel_is_slave(raw) {
         Ok(format!(
             "slave 0x{:02X}",
             u16::from_le_bytes([raw[8], raw[9]])
@@ -718,6 +813,65 @@ mod tests {
         );
         // A 10-bit address used as one is simply out of range.
         assert!(address_hint(0x400, true).is_none());
+    }
+
+    #[test]
+    fn a_decimal_address_is_shown_in_hex() {
+        let hint = decimal_address_hint("42", 42).unwrap();
+        assert!(hint.contains("decimal 42, which is 0x2A"), "{hint}");
+        assert!(hint.ends_with("so 0x42 may be what you meant"), "{hint}");
+        // Typed in hex, or too small for the readings to differ.
+        assert!(decimal_address_hint("0x42", 0x42).is_none());
+        assert!(decimal_address_hint("9", 9).is_none());
+        assert!(decimal_address_hint("0x155", 0x155).is_none());
+    }
+
+    #[test]
+    fn hex_bytes_may_each_carry_a_prefix() {
+        assert_eq!(
+            parse_hex("0xca 0xfe 0xba 0xbe").unwrap(),
+            [0xca, 0xfe, 0xba, 0xbe]
+        );
+        assert_eq!(parse_hex("0xca fe").unwrap(), [0xca, 0xfe]);
+        assert_eq!(parse_hex("0x").unwrap(), Vec::<u8>::new());
+        // One per group: a doubled one is still a typo.
+        assert!(parse_hex("0x0xca").is_err());
+        assert!(parse_hex("0xca0xfe").is_err());
+    }
+
+    #[test]
+    fn counts_and_timeouts_take_what_people_type() {
+        assert_eq!(parse_count("4").unwrap(), 4);
+        assert_eq!(parse_count("0x04").unwrap(), 4);
+        assert_eq!(parse_count("0x1F4").unwrap(), 500);
+        assert!(parse_count("four").is_err());
+        assert!(parse_count("0x100000000").is_err());
+
+        assert_eq!(parse_timeout_ms("500").unwrap(), 500);
+        assert_eq!(parse_timeout_ms("500ms").unwrap(), 500);
+        assert_eq!(parse_timeout_ms("2s").unwrap(), 2000);
+        assert_eq!(parse_timeout_ms("0.5s").unwrap(), 500);
+        assert_eq!(parse_timeout_ms("2x").unwrap_err(), TIMEOUT_HELP);
+        assert_eq!(parse_i2c_timeout("60000").unwrap(), 60_000);
+        assert_eq!(parse_i2c_timeout("60s").unwrap(), 60_000);
+        assert!(parse_i2c_timeout("61s").is_err());
+        assert!(parse_i2c_timeout("60001").is_err());
+    }
+
+    #[test]
+    fn a_missing_libusb_says_which_setting_finds_it() {
+        let error = |message: &str| Error {
+            code: -8,
+            backend_code: 0,
+            firmware_status: 0,
+            completion_unknown: false,
+            message: message.to_string(),
+        };
+        let missing = error("cannot load libusb: dlopen(libusb-1.0.so.0, 0x0006)");
+        assert!(missing_library_help(&missing)
+            .unwrap()
+            .contains("SI104_LIBUSB"));
+        assert!(missing_library_help(&error("device rejected command")).is_none());
     }
 
     #[test]

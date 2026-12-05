@@ -8,9 +8,9 @@
 //!
 //! ```text
 //! # si104 1.0.0  start 2026-12-03T19:41:14.250+08:00  serial=auto  config=(none)  profile=(none)
-//! 2026-12-03 19:41:20.102  ok  0.61s  scan --channel 0 --rate 100k  found=1 addresses=0x45
+//! 2026-12-03 19:41:20.102  ok  0.61s  scan --ch 0 --rate 100k  found=1 addresses=0x45
 //! 2026-12-03 19:41:25.480  ok  0.02s  read 0x20 4  (iic 0, addr 0x45, 100 kHz)  data_hex=11223344 size=4
-//! 2026-12-03 19:41:35.010  exit 1  0.03s  scan --channel 2  error: channel 2 is configured as an I2C slave
+//! 2026-12-03 19:41:35.010  exit 1  0.03s  scan --ch 2  error: channel 2 is configured as an I2C slave
 //! ```
 //!
 //! Logging must never get in the way of a command: a log that cannot be
@@ -41,7 +41,7 @@ pub(crate) struct Current {
     /// What unqualified commands act on (the shell's session).
     context: Option<String>,
     results: Vec<String>,
-    /// The blocks the command showed, one line each.
+    /// The blocks shown under the command, with one field per line.
     blocks: Vec<String>,
     errors: Vec<String>,
     /// The exit code, when the command failed; `USAGE_ERROR` for an error
@@ -317,21 +317,29 @@ pub fn result(text: &str) {
     });
 }
 
-/// A block the command showed, such as a channel's status: one indented
-/// line under the command's, `Label=value  Label=value`.
+/// A block the command showed, such as a channel's status: a heading and
+/// one indented `Label=value` line per field.
 pub fn block(title: Option<&str>, rows: &[(&str, String)]) {
     with_journal(|journal| {
         if journal.quiet || journal.current.started.is_none() {
             return;
         }
-        let fields: Vec<String> = rows
-            .iter()
-            .map(|(label, value)| format!("{label}={value}"))
-            .collect();
-        journal.current.blocks.push(match title {
-            Some(title) => format!("{title}: {}", fields.join("  ")),
-            None => fields.join("  "),
-        });
+        let mut lines = Vec::with_capacity(rows.len() + title.is_some() as usize);
+        if let Some(title) = title {
+            lines.push(format!("{title}:"));
+        }
+        let field_indent = if title.is_some() { "  " } else { "" };
+        lines.extend(
+            rows.iter()
+                .map(|(label, value)| format!("{field_indent}{label}={value}")),
+        );
+        journal.current.blocks.extend(lines);
+        #[cfg(debug_assertions)]
+        eprintln!(
+            "[debug] journal::block: title={} fields={} result=queued",
+            title.unwrap_or("(none)"),
+            rows.len()
+        );
     });
 }
 
@@ -376,7 +384,7 @@ pub fn finish() -> Option<i32> {
         let code = journal.current.exit;
         if let (Some(file), Some(started)) = (&mut journal.file, journal.current.started) {
             let time = now().format(clock_format()).unwrap_or_default();
-            let mut lines = vec![record(&time, started, &journal.current)];
+            let mut lines = record(&time, started, &journal.current);
             lines.extend(
                 journal
                     .current
@@ -424,9 +432,22 @@ pub fn restore(set_aside: Current) {
     with_journal(|journal| journal.current = set_aside);
 }
 
-/// One log line: the time, the outcome, the duration, the typed line, then
-/// the result lines and the errors.
-fn record(time: &str, started: Instant, current: &Current) -> String {
+/// The command line and any result continuations.
+fn record(time: &str, started: Instant, current: &Current) -> Vec<String> {
+    // shortcut: only `info` and profile listings have multi-line summaries;
+    // extend if another command adds one.
+    let separate_results = current.results.len() > 1
+        && matches!(
+            current.line.split_whitespace().next(),
+            Some("info" | "profile")
+        );
+    #[cfg(debug_assertions)]
+    eprintln!(
+        "[debug] journal::record: command={} results={} separate={} result=start",
+        current.line,
+        current.results.len(),
+        separate_results
+    );
     let status = match current.exit {
         Some(code) => format!("exit {code}"),
         None => "ok".to_string(),
@@ -440,9 +461,17 @@ fn record(time: &str, started: Instant, current: &Current) -> String {
     if let Some(context) = &current.context {
         parts.push(format!("({context})"));
     }
-    parts.extend(current.results.iter().cloned());
+    if !separate_results {
+        parts.extend(current.results.iter().cloned());
+    }
     parts.extend(current.errors.iter().map(|error| format!("error: {error}")));
-    parts.join("  ")
+    let mut lines = vec![parts.join("  ")];
+    if separate_results {
+        lines.extend(current.results.iter().map(|result| format!("    {result}")));
+    }
+    #[cfg(debug_assertions)]
+    eprintln!("[debug] journal::record: lines={} result=ok", lines.len());
+    lines
 }
 
 #[cfg(test)]
@@ -507,7 +536,9 @@ mod tests {
         // Another test may report an error into this record meanwhile, so
         // only check what must be on the line.
         assert!(lines[1].contains("  vcc"), "{}", lines[1]);
-        assert_eq!(lines[2], "    VCC: Output=yes  Measured=3094 mV");
+        assert_eq!(lines[2], "    VCC:");
+        assert_eq!(lines[3], "      Output=yes");
+        assert_eq!(lines[4], "      Measured=3094 mV");
         assert!(
             lines.iter().all(|line| !line.contains("  scan")),
             "a paused command leaves no line: {text}"
@@ -592,7 +623,8 @@ mod tests {
             "19:41:25.480",
             Instant::now(),
             &current(None, &["data_hex=11223344 size=4"], &[]),
-        );
+        )
+        .remove(0);
         let fields: Vec<&str> = line.split("  ").collect();
         assert_eq!(
             fields[..5],
@@ -613,7 +645,8 @@ mod tests {
             "00:00:00.000",
             Instant::now(),
             &current(Some(USAGE_ERROR), &[], &["no addr yet"]),
-        );
+        )
+        .remove(0);
         assert!(line.starts_with("00:00:00.000  exit 2  "), "{line}");
         assert!(line.ends_with("  error: no addr yet"), "{line}");
 
@@ -622,9 +655,24 @@ mod tests {
             "00:00:00.000",
             Instant::now(),
             &current(Some(1), &["found=0"], &["bus timeout"]),
-        );
+        )
+        .remove(0);
         assert!(line.contains("  exit 1  "), "{line}");
         assert!(line.ends_with("found=0  error: bus timeout"), "{line}");
+    }
+
+    #[test]
+    fn multi_line_summaries_are_written_as_indented_continuations() {
+        for command in ["info", "profile"] {
+            let mut current = current(None, &["Detected adapter: SI104", "iic 0 master"], &[]);
+            current.line = command.to_string();
+            let lines = record("19:41:25.480", Instant::now(), &current);
+            let expected_tail = format!("{command}  (iic 0, addr 0x45, 100 kHz)");
+            assert_eq!(lines.len(), 3);
+            assert!(lines[0].ends_with(expected_tail.as_str()));
+            assert_eq!(lines[1], "    Detected adapter: SI104");
+            assert_eq!(lines[2], "    iic 0 master");
+        }
     }
 
     #[test]

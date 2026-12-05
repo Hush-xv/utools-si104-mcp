@@ -27,6 +27,17 @@ pub struct Captured {
     pub errors: Vec<String>,
     /// The `hint:` and `note:` lines.
     pub hints: Vec<String>,
+    /// Raw device status values for automation; the displayed strings stay
+    /// in the existing top-level fields for compatibility.
+    pub device_error_codes: Option<DeviceErrorCodes>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceErrorCodes {
+    pub device_code: i32,
+    pub backend_code: i32,
+    pub firmware_status: u16,
+    pub completion_unknown: bool,
 }
 
 thread_local! {
@@ -238,6 +249,92 @@ pub fn error_report(msg: &str, codes: &[(&str, String)]) {
     }
 }
 
+/// Keep the device's numeric codes typed in the structured error object.
+pub fn device_error_codes(
+    device_code: i32,
+    backend_code: i32,
+    firmware_status: u16,
+    completion_unknown: bool,
+) {
+    collect(|captured| {
+        captured.device_error_codes = Some(DeviceErrorCodes {
+            device_code,
+            backend_code,
+            firmware_status,
+            completion_unknown,
+        });
+    });
+}
+
+fn error_kind(exit_code: i32) -> &'static str {
+    match exit_code {
+        1 => "device",
+        2 => "argument",
+        130 => "interrupted",
+        _ => "command",
+    }
+}
+
+/// The stable response envelope shared by command results and failures.
+pub fn status_document(ok: bool, exit_code: i32) -> Value {
+    let mut top = serde_json::Map::new();
+    top.insert("schema_version".into(), json!(1));
+    top.insert("ok".into(), Value::Bool(ok));
+    top.insert("exit_code".into(), Value::from(exit_code));
+    if !ok {
+        top.insert(
+            "error".into(),
+            json!({
+                "kind": error_kind(exit_code),
+                "messages": [],
+            }),
+        );
+    }
+    Value::Object(top)
+}
+
+/// A failure outside a captured command, such as clap or configuration.
+pub fn error_document(kind: &str, message: &str, exit_code: i32, hints: &[String]) -> Value {
+    let mut document = status_document(false, exit_code);
+    document["error"]["kind"] = json!(kind);
+    document["error"]["messages"] = json!([message]);
+    document["errors"] = json!([message]);
+    if !hints.is_empty() {
+        document["hints"] = json!(hints);
+    }
+    document
+}
+
+/// Report a failure as text or as one structured JSON line.
+pub fn report_error(
+    kind: &str,
+    message: &str,
+    exit_code: i32,
+    hints: &[String],
+    json_output: bool,
+) {
+    #[cfg(debug_assertions)]
+    eprintln!(
+        "[debug] ui::report_error: kind={kind} exit={exit_code} json={json_output} hints={}",
+        hints.len()
+    );
+    if json_output {
+        crate::journal::error(
+            message
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .trim_start_matches("error: "),
+        );
+        println!("{}", error_document(kind, message, exit_code, hints));
+    } else {
+        error(message);
+        for message_hint in hints {
+            hint(message_hint);
+        }
+    }
+}
+
 pub fn hint(msg: &str) {
     if collect(|captured| captured.hints.push(msg.to_string())).is_some() {
         return;
@@ -287,7 +384,10 @@ pub fn hexdump(base: u32, data: &[u8]) {
 /// shown (`3218 mV`), never guessed from digits: `11223344` is data.
 pub fn document(captured: &Captured, ok: bool, exit_code: i32) -> Value {
     let single = captured.groups.len() == 1;
-    let mut top = serde_json::Map::new();
+    let mut top = status_document(ok, exit_code)
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
     let mut blocks = serde_json::Map::new();
     for group in &captured.groups {
         let fields: serde_json::Map<String, Value> = group
@@ -302,8 +402,19 @@ pub fn document(captured: &Captured, ok: bool, exit_code: i32) -> Value {
             None => top.extend(fields),
         }
     }
-    top.insert("ok".into(), Value::Bool(ok));
-    top.insert("exit_code".into(), Value::from(exit_code));
+    if !ok {
+        let error = top
+            .get_mut("error")
+            .and_then(Value::as_object_mut)
+            .expect("failed documents have an error object");
+        error.insert("messages".into(), json!(captured.errors));
+        if let Some(codes) = &captured.device_error_codes {
+            error.insert("device_code".into(), json!(codes.device_code));
+            error.insert("backend_code".into(), json!(codes.backend_code));
+            error.insert("firmware_status".into(), json!(codes.firmware_status));
+            error.insert("completion_unknown".into(), json!(codes.completion_unknown));
+        }
+    }
     if !blocks.is_empty() {
         top.insert("blocks".into(), Value::Object(blocks));
     }
@@ -393,7 +504,7 @@ mod tests {
         // because the command gave one; digits-only text is still text.
         assert_eq!(
             document(&captured, true, 0).to_string(),
-            r#"{"data_hex":"11223344","exit_code":0,"ok":true,"size":4}"#
+            r#"{"data_hex":"11223344","exit_code":0,"ok":true,"schema_version":1,"size":4}"#
         );
         let captured = Captured {
             groups: vec![Group {
@@ -404,7 +515,7 @@ mod tests {
         };
         assert_eq!(
             document(&captured, true, 0).to_string(),
-            r#"{"data_hex":"11223344","exit_code":0,"ok":true}"#
+            r#"{"data_hex":"11223344","exit_code":0,"ok":true,"schema_version":1}"#
         );
     }
 
@@ -432,7 +543,7 @@ mod tests {
         };
         assert_eq!(
             document(&captured, true, 0).to_string(),
-            r#"{"blocks":{"i2c_channel_2":{"i_o_modes":"0x3F","register_width":"16 bits"},"vcc":{"fail_reason":"0","measured":"3218 mV"}},"exit_code":0,"ok":true,"rx_bytes":4,"rx_hex":"aabbccdd"}"#
+            r#"{"blocks":{"i2c_channel_2":{"i_o_modes":"0x3F","register_width":"16 bits"},"vcc":{"fail_reason":"0","measured":"3218 mV"}},"exit_code":0,"ok":true,"rx_bytes":4,"rx_hex":"aabbccdd","schema_version":1}"#
         );
     }
 
@@ -449,15 +560,21 @@ mod tests {
             results: vec!["found=1".into()],
             errors: vec!["[scan aborted at 0x50] nobody there".into()],
             hints: vec!["check the wiring".into()],
+            device_error_codes: Some(DeviceErrorCodes {
+                device_code: -10,
+                backend_code: 0,
+                firmware_status: 7,
+                completion_unknown: true,
+            }),
         };
         assert_eq!(
             document(&captured, false, 1).to_string(),
-            r#"{"code":"-10 (device rejected the request)","completion_unknown":"true","errors":["[scan aborted at 0x50] nobody there"],"exit_code":1,"hints":["check the wiring"],"ok":false,"results":["found=1"]}"#
+            r#"{"code":"-10 (device rejected the request)","completion_unknown":"true","error":{"backend_code":0,"completion_unknown":true,"device_code":-10,"firmware_status":7,"kind":"device","messages":["[scan aborted at 0x50] nobody there"]},"errors":["[scan aborted at 0x50] nobody there"],"exit_code":1,"hints":["check the wiring"],"ok":false,"results":["found=1"],"schema_version":1}"#
         );
         // An empty document still says how the command ended.
         assert_eq!(
             document(&Captured::default(), true, 0).to_string(),
-            r#"{"exit_code":0,"ok":true}"#
+            r#"{"exit_code":0,"ok":true,"schema_version":1}"#
         );
     }
 
